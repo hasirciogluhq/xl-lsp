@@ -1,0 +1,5 @@
+.xlang/
+xlang.local.toml
+/xl-lsp
+*.o
+.DS_Store

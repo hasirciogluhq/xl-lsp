@@ -1,0 +1,16 @@
+// jsonrpc: the JSON-RPC frame reader/writer of the LSP transport.
+//
+// Skeleton: one placeholder suite so the test runner has a file to build; real cases go
+// here as the framing and message code is written.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue
+
+@entry fn main() -> i32 {
+    local s: Suite
+    suiteInit(&s)
+    test(&s, "skeleton", placeholder)
+    return suiteRun(&s)
+}
+
+fn placeholder(t: *T) {
+    expectTrue(t, true)
+}

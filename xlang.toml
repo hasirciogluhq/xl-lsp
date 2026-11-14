@@ -1,0 +1,5 @@
+[package]
+name = "github.com/hasirciogluhq/xl-lsp"
+root = "src"
+
+[dependencies]

@@ -1,0 +1,10 @@
+// xl-lsp entry point: the `xl-lsp` binary.
+//
+// The server speaks the Language Server Protocol over stdio (JSON-RPC on stdin/stdout).
+// Skeleton: it starts, prints and exits; the protocol loop is not implemented yet.
+from "std" import println
+
+@entry fn main() -> i32 {
+    println("xl-lsp: hello world (skeleton, no protocol loop yet)")
+    return 0
+}
