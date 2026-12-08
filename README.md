@@ -1,8 +1,9 @@
 # xl-lsp
 
 The **Language Server Protocol** implementation for
-[**xlang**](https://github.com/hasirciogluhq/xlang) — a low-level, LLVM-based
-systems programming language — written *in xlang itself*.
+[**xlang**](https://github.com/hasirciogluhq/xlang) — a low-level systems
+programming language with a self-hosted native compiler — written *in xlang
+itself*.
 
 > **Status: initial development (skeleton).** The project layout, package
 > manifest, build entry point and test harness exist. The protocol is **not
