@@ -1,0 +1,7 @@
+# xlang.lock: written by `xl pkg`; do not edit.
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-jsonrpc"
+version = "v0.1.0"
+commit = "6b2d2d907e634db77c848d14d0e2857defa73895"
+source = "https://github.com/hasirciogluhq/xl-jsonrpc.git"

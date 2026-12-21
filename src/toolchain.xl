@@ -8,7 +8,7 @@
 from "std" import String, Vec, Option, Stream, jsonPointerGet, jsonMembers, jsonText, format
 from "std/os/process" import Command, Stdio
 from "std/os/env" import get
-from "rpc" import raw, text
+from "github.com/hasirciogluhq/xl-jsonrpc" import Message
 
 /// How to check one file: the compiler, its arguments (without the file), and why the `xl` way
 /// failed, if it did.
@@ -27,12 +27,13 @@ export fn checker(path: *String) -> Checker {
     xl.arg(path.clone())
     xl.cwd(dirOf(path))
     if xl.output().isNone() && xl.outText.startsWith("{") {
-        local out = xl.outText.clone()
-        local problem = text(&out, "/problem")
+        local env = Message(xl.outText.clone())
+        local problem = env.string("/problem")
         if problem.length() == 0 {
-            c.xlc = text(&out, "/xlc")
-            local at = jsonPointerGet(&out, &String("/arguments"))
-            for m in jsonMembers(&out, at.at) { c.args.push(jsonText(&out, m.at, m.end)) }
+            c.xlc = env.string("/xlc")
+            local out = &env.text
+            local at = jsonPointerGet(out, &String("/arguments"))
+            for m in jsonMembers(out, at.at) { c.args.push(jsonText(out, m.at, m.end)) }
             return c
         }
         c.problem = problem

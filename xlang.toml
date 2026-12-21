@@ -3,3 +3,4 @@ name = "github.com/hasirciogluhq/xl-lsp"
 root = "src"
 
 [dependencies]
+"github.com/hasirciogluhq/xl-jsonrpc" = "v0.1.0"

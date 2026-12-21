@@ -9,13 +9,15 @@ This repository is `xl-lsp`, the Language Server Protocol implementation for
 - A compiler (`xlc`) and the standard library (`xl-std`). Install the toolchain
   with the [xlang installer](https://github.com/hasirciogluhq/xlang#install)
   and `xl lc install`.
-- Build the binary:
+- Install the packages and build the binary:
 
   ```bash
-  xlc src/main.xl -M std=<xl-std>/src --import std -DfeatureDefaultAllocator=true -o xl-lsp
+  xl pkg install
+  xl build src/main.xl -o xl-lsp
   ```
 
-- Run the tests: `test/unit/run.sh` and `test/e2e/run.sh`.
+- Run the tests: `test/unit/run.sh` and `test/e2e/run.sh` (they read the flags from
+  `scripts/flags.sh`, which needs `jq`).
 
 ## Rules
 

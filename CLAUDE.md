@@ -7,7 +7,8 @@
 
 ## Layout
 - `xlang.toml`: `[package] name = "github.com/hasirciogluhq/xl-lsp"`, `root = "src"`.
-- `src/rpc.xl` framing and JSON access, `src/server.xl` the requests, `src/toolchain.xl` the xl/xlc subprocesses, `src/diagnostics.xl` the conversion, `src/uri.xl` URIs. The README layout table lists them; keep it in step.
+- JSON-RPC (framing, messages) comes from the package `github.com/hasirciogluhq/xl-jsonrpc` (`xlang.toml`, exact tag). A reusable library std lacks goes into its own `xl-<name>` repo the same way.
+- `src/server.xl` the requests, `src/toolchain.xl` the xl/xlc subprocesses, `src/diagnostics.xl` the conversion, `src/uri.xl` URIs. The README layout table lists them; keep it in step.
 - `test/unit/*.test.xl` end in `suiteRun` (`std/testing`) and reach no OS call (the `Server` has a `capture` mode for this); `test/e2e/*.xl` run the real compiler. Both have a `run.sh`.
 
 ## Releases
@@ -24,8 +25,8 @@
 - Documentation of the language lives in `xlang-docs/`; this server is documented only in this repo's `README.md`, which must match the tree.
 
 ## Tooling
-- Build: `xlc src/main.xl -M std=<xl-std> --import std -DfeatureDefaultAllocator=true -o xl-lsp`.
-- Test: `test/unit/run.sh [xlc]` and `test/e2e/run.sh [xlc]`; `XLANG_STD` overrides the standard library path.
+- Build: `xl pkg install`, then `xl build src/main.xl -o xl-lsp` (or `xlc src/main.xl $(scripts/flags.sh) -o xl-lsp`).
+- Test: `test/unit/run.sh [xlc]` and `test/e2e/run.sh [xlc]`; both take their flags from `scripts/flags.sh` (`xl env --json`).
 - `/xl-lsp`, `*.o`, `.xlang/` and `xlang.local.toml` are not committed.
 
 ## Rules

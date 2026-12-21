@@ -11,13 +11,17 @@ xlc=${1:-${XLC:-xlc}}
 filter=${XLANG_E2E_FILTER:-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# The stdlib and the packages (scripts/flags.sh: `xl env --json`, after `xl pkg install`).
+flags=()
+list=$("$here/../../scripts/flags.sh") || exit 1
+while IFS= read -r a; do flags+=("$a"); done <<<"$list"
 
 pass=0; fail=0
 for src in "$here"/*.xl; do
   name=$(basename "$src" .xl)
   [ "$name" = "lib" ] && continue
   if [ -n "$filter" ] && ! [[ $name =~ $filter ]]; then continue; fi
-  if ! "$xlc" "$src" -M "std=${XLANG_STD:-std}" -M "lsp=$root" --import std -DfeatureDefaultAllocator=true -o "$work/$name" >"$work/$name.out" 2>&1; then
+  if ! "$xlc" "$src" ${flags[@]+"${flags[@]}"} -M "lsp=$root" -o "$work/$name" >"$work/$name.out" 2>&1; then
     echo "FAIL [e2e/$name] (build)"; sed 's/^/    /' "$work/$name.out" | tail -20; fail=$((fail + 1)); continue
   fi
   "$work/$name" >>"$work/$name.out" 2>&1

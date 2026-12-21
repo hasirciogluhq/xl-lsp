@@ -1,43 +1,19 @@
-// jsonrpc: framing, JSON access, URIs, the diagnostic conversion and the lifecycle of the server.
-// Nothing here reaches the OS: the stream reads only its pending bytes and the server captures
-// what it would write.
-from "std" import String, Stream
+// server: URIs, the diagnostic conversion and the lifecycle of the server. Nothing here reaches
+// the OS: the server captures what it would write. Framing and JSON-RPC messages are tested in
+// xl-jsonrpc.
+from "std" import String
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq, expectEqStr
-from "lsp/rpc" import readMessage, frame, raw, text, response
 from "lsp/uri" import uriToPath, pathToUri
 from "lsp/diagnostics" import convert, array
 from "lsp/server" import Server
 
 @entry fn main() -> i32 {
-    local s: Suite
+    local s = Suite { }
     suiteInit(&s)
-    test(&s, "frame and read", frameAndRead)
-    test(&s, "json access", jsonAccess)
     test(&s, "uri", uris)
     test(&s, "diagnostics", diagnostics)
     test(&s, "lifecycle", lifecycle)
     return suiteRun(&s)
-}
-
-fn frameAndRead(t: *T) {
-    local body = String("{\"id\":1}")
-    local framed = frame(&body)
-    expectEqStr(t, framed.asStr(), "Content-Length: 8\r\n\r\n{\"id\":1}")
-    local input = Stream(-1, false)
-    input.pending = String("Content-Type: x\r\ncontent-length: 2\r\n\r\n{}Content-Length: 8\r\n\r\n{\"id\":1}")
-    expectEqStr(t, readMessage(&input).unwrap().asStr(), "{}")
-    expectEqStr(t, readMessage(&input).unwrap().asStr(), "{\"id\":1}")
-    expectTrue(t, readMessage(&input).isNone())
-}
-
-fn jsonAccess(t: *T) {
-    local msg = String("{\"id\":\"a\\\"b\",\"params\":{\"n\":[1,2]}}")
-    expectEqStr(t, raw(&msg, "/id").asStr(), "\"a\\\"b\"")
-    expectEqStr(t, text(&msg, "/id").asStr(), "a\"b")
-    expectEqStr(t, raw(&msg, "/params/n/1").asStr(), "2")
-    expectEqStr(t, raw(&msg, "/missing").asStr(), "")
-    local id = String("7")
-    expectEqStr(t, response(&id, "null").asStr(), "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}")
 }
 
 fn uris(t: *T) {
@@ -71,7 +47,9 @@ fn lifecycle(t: *T) {
     expectTrue(t, server.out.get(1).contains("-32601"))
     server.handle(&String("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.xl\"},\"contentChanges\":[{\"text\":\"a\"}]}}"))
     expectEq(t, server.out.length() as i64, 2)
+    server.handle(&String("[1]"))
+    expectTrue(t, server.out.get(2).contains("\"id\":null,\"error\":{\"code\":-32600"))
     server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"))
-    expectEqStr(t, server.out.get(2).asStr(), "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}")
+    expectEqStr(t, server.out.get(3).asStr(), "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}")
     expectEq(t, server.handle(&String("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")) as i64, 0)
 }

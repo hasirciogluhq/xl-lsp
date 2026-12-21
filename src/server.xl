@@ -8,16 +8,14 @@
 // it (LSP 3.17), otherwise columns are exact for ASCII lines only.
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
 from "std" import String, Vec, Stream, stdin, print, format
-from "rpc" import readMessage, frame, raw, text, quote, response, errorResponse, notification
+from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, frame, Message, Kind, quote, response, errorResponse,
+    notification, METHOD_NOT_FOUND, INVALID_REQUEST
 from "uri" import uriToPath, pathToUri
 from "toolchain" import checker, check, formatText, dirOf
 from "diagnostics" import convert, array
 
 /// The server's version, sent in `serverInfo`.
 export const VERSION: str = "0.1.0" // x-release-please-version
-
-/// JSON-RPC: the method does not exist.
-const METHOD_NOT_FOUND: i64 = -32601
 
 /// One open document and the other files its last check published diagnostics for.
 class Document {
@@ -34,29 +32,31 @@ export class Server {
     capture: bool
 
     /// Handles one message; returns the process exit code after `exit`, else -1.
-    fn handle(self, msg: *String) -> i32 {
-        local method = text(msg, "/method")
-        local id = raw(msg, "/id")
+    fn handle(self, body: *String) -> i32 {
+        local msg = Message(body.clone())
+        if msg.kind == Kind.Invalid {
+            self.send(errorResponse("null", INVALID_REQUEST, "not a JSON-RPC message"))
+            return -1
+        }
+        local method = &msg.method
+        local id = msg.id.asStr()
+        local uri = msg.string("/params/textDocument/uri")
         if method.equals("initialize") {
-            self.utf8 = raw(msg, "/params/capabilities/general/positionEncodings").contains("\"utf-8\"")
-            self.reply(&id, capabilities(self.utf8).asStr())
+            self.utf8 = msg.raw("/params/capabilities/general/positionEncodings").contains("\"utf-8\"")
+            self.send(response(id, capabilities(self.utf8).asStr()))
         } else if method.equals("shutdown") {
             self.shuttingDown = true
-            self.reply(&id, "null")
+            self.send(response(id, "null"))
         } else if method.equals("exit") {
             return self.shuttingDown ? 0 : 1
         } else if method.equals("textDocument/didOpen") {
-            local uri = text(msg, "/params/textDocument/uri")
-            self.update(&uri, text(msg, "/params/textDocument/text"))
+            self.update(&uri, msg.string("/params/textDocument/text"))
             self.diagnose(&uri)
         } else if method.equals("textDocument/didChange") {
-            local uri = text(msg, "/params/textDocument/uri")
-            self.update(&uri, text(msg, "/params/contentChanges/0/text"))
+            self.update(&uri, msg.string("/params/contentChanges/0/text"))
         } else if method.equals("textDocument/didSave") {
-            local uri = text(msg, "/params/textDocument/uri")
             self.diagnose(&uri)
         } else if method.equals("textDocument/didClose") {
-            local uri = text(msg, "/params/textDocument/uri")
             local i = self.find(&uri)
             if i >= 0 {
                 local doc = self.docs.remove(i as usize)
@@ -64,10 +64,9 @@ export class Server {
                 self.publish(&uri, &String("[]"))
             }
         } else if method.equals("textDocument/formatting") {
-            local uri = text(msg, "/params/textDocument/uri")
-            self.reply(&id, self.format(&uri).asStr())
-        } else if id.length() != 0 {
-            self.send(errorResponse(&id, METHOD_NOT_FOUND, format("unhandled method {}", &method).asStr()))
+            self.send(response(id, self.format(&uri).asStr()))
+        } else if msg.kind == Kind.Request {
+            self.send(errorResponse(id, METHOD_NOT_FOUND, format("unhandled method {}", method).asStr()))
         }
         return -1
     }
@@ -149,17 +148,13 @@ export class Server {
 
     fn publish(self, uri: *String, diagnostics: *String) {
         local params = format("{{\"uri\":{},\"diagnostics\":{}}}", &quote(uri.asStr()), diagnostics)
-        self.send(notification("textDocument/publishDiagnostics", &params))
+        self.send(notification("textDocument/publishDiagnostics", params.asStr()))
     }
 
     /// A `window/logMessage` of type Warning.
     fn log(self, message: str) {
         local params = format("{{\"type\":2,\"message\":{}}}", &quote(message))
-        self.send(notification("window/logMessage", &params))
-    }
-
-    fn reply(self, id: *String, result: str) {
-        self.send(response(id, result))
+        self.send(notification("window/logMessage", params.asStr()))
     }
 
     fn send(self, body: String) {

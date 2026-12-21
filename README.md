@@ -56,35 +56,45 @@ vim.lsp.enable('xl_lsp')
 | `xlang.toml` | Package manifest: `[package] root = "src"` |
 | `src/index.xl` | Library entry: re-exports the modules below |
 | `src/main.xl` | Binary entry (`@entry`): the `xl-lsp` executable |
-| `src/rpc.xl` | JSON-RPC framing (`Content-Length`), JSON access by pointer, messages |
 | `src/server.xl` | The lifecycle and the text document requests |
 | `src/toolchain.xl` | `xl env --json`, `xlc --check`, `xl fmt --stdin` |
 | `src/diagnostics.xl` | xlc JSON diagnostics to LSP diagnostics |
 | `src/uri.xl` | `file:` URIs to paths and back |
 | `test/unit/` | Unit suites (`*.test.xl`, `std/testing`, run with `run.sh`) |
 | `test/e2e/` | End-to-end programs (`*.xl`, run with `run.sh`) |
-| `scripts/toolchain.sh` | Fetches the toolchain pinned in `toolchain.env` |
+| `scripts/toolchain.sh` | Fetches the toolchain pinned in `toolchain.env` and installs the packages |
+| `scripts/flags.sh` | The compiler arguments of the package (`xl env --json`) |
 | `scripts/dist.sh` | Builds the release archives of every target |
+
+## Dependencies
+
+- [xl-jsonrpc](https://github.com/hasirciogluhq/xl-jsonrpc): JSON-RPC 2.0
+  messages and `Content-Length` framing. Pinned in `xlang.toml`, locked in
+  `xlang.lock`; `xl pkg install` puts it in `.xlang/cache/`.
 
 ## Build
 
 ```bash
-xlc src/main.xl -M std=<xl-std> --import std -DfeatureDefaultAllocator=true -o xl-lsp
+xl pkg install
+xl build src/main.xl -o xl-lsp
 ```
 
-With the toolchain installed, `xl build src/main.xl` resolves the standard
-library itself. xlc cross-builds every target from one host
+`xl` resolves the compiler, the standard library and the packages; the plain
+compiler line is `xlc src/main.xl $(scripts/flags.sh) -o xl-lsp`. xlc
+cross-builds every target from one host
 (`--target x86_64-linux|aarch64-linux|x86_64-apple-darwin|aarch64-apple-darwin|x86_64-pc-windows-msvc`).
 
 ## Test
 
 ```bash
+xl pkg install
 test/unit/run.sh [path/to/xlc]
 test/e2e/run.sh  [path/to/xlc]
 ```
 
-`XLANG_STD` points either script at the standard library. The e2e test runs
-the real compiler: it needs `xl`, or `XLC` and `XLANG_STD`.
+Both scripts take the stdlib and the packages from `xl env --json`
+(`scripts/flags.sh`, needs `jq`), so `$XLANG_STD` and `xlang.local.toml` apply.
+The e2e test runs the real compiler.
 
 ## Releases
 

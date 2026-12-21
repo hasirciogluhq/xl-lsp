@@ -9,7 +9,7 @@ from "std/io/files" import makeDirAll, removeAll
 from "std/os/process" import id
 from "lsp/server" import Server
 from "lsp/uri" import pathToUri
-from "lsp/rpc" import quote
+from "github.com/hasirciogluhq/xl-jsonrpc" import quote
 
 @entry fn main() -> i32 {
     local dir = format("/tmp/xl-lsp-e2e-{}", id() as i64)

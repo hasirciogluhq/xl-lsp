@@ -1,5 +1,6 @@
 #!/bin/bash
-# Fetches the toolchain pinned in toolchain.env from the GitHub releases: xlc, xl and the stdlib.
+# Fetches the toolchain pinned in toolchain.env from the GitHub releases: xlc, xl and the stdlib,
+# then installs the packages of xlang.lock with that `xl`.
 #   scripts/toolchain.sh <host> <dir>        host: linux_amd64, linux_arm64, darwin_amd64, darwin_arm64
 # Needs `gh` (GH_TOKEN). Under GitHub Actions it also exports XLC, XL, XLANG_STD and PATH for the
 # next steps; elsewhere it prints them.
@@ -23,6 +24,8 @@ fetch xl-std "$STD_TAG" "xl-std_*.tar.gz" "$dir/std"
 xlc=$(find "$dir/xlc" -type f -name xlc | head -1)
 xl=$(find "$dir/xl" -type f -name xl | head -1)
 std=$(dirname "$(find "$dir/std" -maxdepth 2 -name index.xl | head -1)")
+# The packages of xlang.lock into .xlang/cache (scripts/flags.sh reads them through `xl env`).
+(cd "$root" && XLC=$xlc XLANG_STD=$std "$xl" pkg install)
 if [ -n "${GITHUB_ENV:-}" ]; then
   { echo "XLC=$xlc"; echo "XL=$xl"; echo "XLANG_STD=$std"; } >>"$GITHUB_ENV"
   dirname "$xl" >>"$GITHUB_PATH"

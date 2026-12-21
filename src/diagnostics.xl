@@ -6,7 +6,7 @@
 // which is what the server announces with `positionEncoding: utf-8`.
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#diagnostic
 from "std" import String, Vec, JsonWriter, toU64, join, format
-from "rpc" import raw, text
+from "github.com/hasirciogluhq/xl-jsonrpc" import Message
 
 /// The diagnostics of one file, each a JSON object.
 export class FileDiagnostics {
@@ -20,10 +20,12 @@ export class FileDiagnostics {
 export fn convert(out: *String, dir: *String, root: *String) -> Vec<FileDiagnostics> {
     local files = Vec<FileDiagnostics>()
     for line in out.lines() {
-        if !line.startsWith("{") || raw(line, "/suppressed").equals("true") { continue }
-        local file = text(line, "/labels/0/file")
+        if !line.startsWith("{") { continue }
+        local d = Message(line.clone())
+        if d.raw("/suppressed").equals("true") { continue }
+        local file = d.string("/labels/0/file")
         local path = file.length() == 0 ? root.clone() : absolute(&file, dir)
-        local item = diagnostic(line)
+        local item = diagnostic(&d)
         local slot = -1 as i64
         for f, i in files {
             if f.path.equals(&path) { slot = i as i64 }
@@ -48,24 +50,24 @@ export fn array(items: *Vec<String>) -> String {
 }
 
 /// One xlc diagnostic line as an LSP `Diagnostic`.
-fn diagnostic(line: *String) -> String {
-    local message = text(line, "/message")
-    local label = text(line, "/labels/0/text")
+fn diagnostic(d: *Message) -> String {
+    local message = d.string("/message")
+    local label = d.string("/labels/0/text")
     if label.length() != 0 { message.append(format("\n{}", &label)) }
-    block(&message, line, "detail")
-    block(&message, line, "reason")
-    block(&message, line, "fix")
+    block(&message, d, "detail")
+    block(&message, d, "reason")
+    block(&message, d, "fix")
     local w = JsonWriter()
     w.beginObject()
     w.key("range")
     w.beginObject()
-    position(&w, "start", number(line, "/labels/0/line"), number(line, "/labels/0/column"))
-    position(&w, "end", number(line, "/labels/0/endLine"), number(line, "/labels/0/endColumn"))
+    position(&w, "start", number(d, "/labels/0/line"), number(d, "/labels/0/column"))
+    position(&w, "end", number(d, "/labels/0/endLine"), number(d, "/labels/0/endColumn"))
     w.endObject()
     w.key("severity")
-    w.valueInt(text(line, "/severity").equals("error") ? 1 : 2)
+    w.valueInt(d.string("/severity").equals("error") ? 1 : 2)
     w.key("code")
-    w.valueString(text(line, "/code").asStr())
+    w.valueString(d.string("/code").asStr())
     w.key("source")
     w.valueString("xlc")
     w.key("message")
@@ -85,17 +87,17 @@ fn position(w: *JsonWriter, name: str, line: u64, column: u64) {
     w.endObject()
 }
 
-fn number(line: *String, ptr: str) -> u64 {
+fn number(d: *Message, ptr: str) -> u64 {
     local n: u64 = 0
-    local t = raw(line, ptr)
+    local t = d.raw(ptr)
     toU64(&t, &n)
     return n
 }
 
 /// Appends `\nname: value` of the compiler's `name` block when it is not empty.
-fn block(message: *String, line: *String, name: str) {
+fn block(message: *String, d: *Message, name: str) {
     local ptr = format("/{}", name)
-    local value = text(line, ptr.asStr())
+    local value = d.string(ptr.asStr())
     if value.length() != 0 { message.append(format("\n{}: {}", name, &value)) }
 }
 
