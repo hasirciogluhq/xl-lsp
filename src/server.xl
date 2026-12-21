@@ -15,7 +15,7 @@ from "toolchain" import checker, check, formatText, dirOf
 from "diagnostics" import convert, array
 
 /// The server's version, sent in `serverInfo`.
-export const VERSION: str = "0.1.0" // x-release-please-version
+export const VERSION: str = "0.2.0" // x-release-please-version
 
 /// One open document and the other files its last check published diagnostics for.
 class Document {
