@@ -1,0 +1,50 @@
+// uri: `file:` URIs (RFC 8089) to paths and back. Bytes outside the unreserved set and `/` are
+// percent-encoded (RFC 3986 section 2.1). A Windows path is `file:///C:/dir/file.xl`.
+// https://www.rfc-editor.org/rfc/rfc8089
+// https://www.rfc-editor.org/rfc/rfc3986
+from "std" import String, isAlnum, hexValue
+
+/// The path of a `file:` URI; empty for any other scheme.
+export fn uriToPath(uri: *String) -> String {
+    if !uri.startsWith("file://") { return String() }
+    local rest = uri.slice(7, uri.length() - 7)
+    local out = String()
+    local i: usize = 0
+    while i < rest.length() {
+        local c = rest.at(i)
+        if c == b'%' && i + 2 < rest.length() && hexValue(rest.at(i + 1)) >= 0 && hexValue(rest.at(i + 2)) >= 0 {
+            out.push((hexValue(rest.at(i + 1)) * 16 + hexValue(rest.at(i + 2))) as u8)
+            i += 3
+        } else {
+            out.push(c)
+            i++
+        }
+    }
+    // `/C:/x` names a Windows drive: the leading slash is not part of the path.
+    if out.length() >= 3 && out.at(0) == b'/' && out.at(2) == b':' {
+        return out.slice(1, out.length() - 1)
+    }
+    return out
+}
+
+/// The `file:` URI of an absolute path.
+export fn pathToUri(path: *String) -> String {
+    local out = String("file://")
+    if path.length() >= 2 && path.at(1) == b':' { out.push(b'/') }
+    for i in 0..path.length() {
+        local c = path.at(i)
+        if c == b'\\' { c = b'/' }
+        if isAlnum(c) || c == b'/' || c == b'-' || c == b'.' || c == b'_' || c == b'~' || c == b':' {
+            out.push(c)
+        } else {
+            out.push(b'%')
+            out.push(hex(c >> 4))
+            out.push(hex(c & 15))
+        }
+    }
+    return out
+}
+
+fn hex(v: u8) -> u8 {
+    return v < 10 ? b'0' + v : b'A' + v - 10
+}

@@ -1,10 +1,16 @@
 // xl-lsp entry point: the `xl-lsp` binary.
 //
 // The server speaks the Language Server Protocol over stdio (JSON-RPC on stdin/stdout).
-// Skeleton: it starts, prints and exits; the protocol loop is not implemented yet.
+// `xl-lsp --version` prints the version and exits.
 from "std" import println
+from "std/os/args" import fromArgv
+from "server" import serve, VERSION
 
-@entry fn main() -> i32 {
-    println("xl-lsp: hello world (skeleton, no protocol loop yet)")
-    return 0
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local args = fromArgv(argc, argv)
+    if args.length() > 1 && (args.get(1).equals("--version") || args.get(1).equals("-V")) {
+        println("xl-lsp {}", VERSION)
+        return 0
+    }
+    return serve()
 }

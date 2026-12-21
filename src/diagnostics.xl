@@ -1,0 +1,109 @@
+// diagnostics: `xlc --diag-format json --context 0` output to LSP `Diagnostic` objects.
+//
+// xlc writes one JSON object per line on stderr: `code`, `severity` (error|warning), `suppressed`,
+// `message`, `labels[]` (`file`, 1-based `line`/`column`, exclusive `endLine`/`endColumn`, `text`),
+// `notes[]`, `detail`, `reason`, `fix`. LSP positions are 0-based; the column is a byte offset,
+// which is what the server announces with `positionEncoding: utf-8`.
+// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#diagnostic
+from "std" import String, Vec, JsonWriter, toU64, join, format
+from "rpc" import raw, text
+
+/// The diagnostics of one file, each a JSON object.
+export class FileDiagnostics {
+    path: String
+    items: Vec<String>
+}
+
+/// The LSP diagnostics in the compiler output `out`, grouped by file. A relative label path is
+/// taken from `dir` (the directory the compiler ran in); a diagnostic without a label goes to
+/// `root` at its first line.
+export fn convert(out: *String, dir: *String, root: *String) -> Vec<FileDiagnostics> {
+    local files = Vec<FileDiagnostics>()
+    for line in out.lines() {
+        if !line.startsWith("{") || raw(line, "/suppressed").equals("true") { continue }
+        local file = text(line, "/labels/0/file")
+        local path = file.length() == 0 ? root.clone() : absolute(&file, dir)
+        local item = diagnostic(line)
+        local slot = -1 as i64
+        for f, i in files {
+            if f.path.equals(&path) { slot = i as i64 }
+        }
+        if slot < 0 {
+            local f = FileDiagnostics()
+            f.path = path
+            files.push(f)
+            slot = (files.length() - 1) as i64
+        }
+        files.get(slot as usize).items.push(item)
+    }
+    return files
+}
+
+/// The `diagnostics` array of `publishDiagnostics` for one file.
+export fn array(items: *Vec<String>) -> String {
+    local out = String("[")
+    out.append(join(items, ","))
+    out.push(b']')
+    return out
+}
+
+/// One xlc diagnostic line as an LSP `Diagnostic`.
+fn diagnostic(line: *String) -> String {
+    local message = text(line, "/message")
+    local label = text(line, "/labels/0/text")
+    if label.length() != 0 { message.append(format("\n{}", &label)) }
+    block(&message, line, "detail")
+    block(&message, line, "reason")
+    block(&message, line, "fix")
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("range")
+    w.beginObject()
+    position(&w, "start", number(line, "/labels/0/line"), number(line, "/labels/0/column"))
+    position(&w, "end", number(line, "/labels/0/endLine"), number(line, "/labels/0/endColumn"))
+    w.endObject()
+    w.key("severity")
+    w.valueInt(text(line, "/severity").equals("error") ? 1 : 2)
+    w.key("code")
+    w.valueString(text(line, "/code").asStr())
+    w.key("source")
+    w.valueString("xlc")
+    w.key("message")
+    w.valueString(message.asStr())
+    w.endObject()
+    return w.out.clone()
+}
+
+/// `{"line":l,"character":c}` under `name`, from 1-based compiler numbers (0 when absent).
+fn position(w: *JsonWriter, name: str, line: u64, column: u64) {
+    w.key(name)
+    w.beginObject()
+    w.key("line")
+    w.valueInt(line > 0 ? (line - 1) as i64 : 0)
+    w.key("character")
+    w.valueInt(column > 0 ? (column - 1) as i64 : 0)
+    w.endObject()
+}
+
+fn number(line: *String, ptr: str) -> u64 {
+    local n: u64 = 0
+    local t = raw(line, ptr)
+    toU64(&t, &n)
+    return n
+}
+
+/// Appends `\nname: value` of the compiler's `name` block when it is not empty.
+fn block(message: *String, line: *String, name: str) {
+    local ptr = format("/{}", name)
+    local value = text(line, ptr.asStr())
+    if value.length() != 0 { message.append(format("\n{}: {}", name, &value)) }
+}
+
+/// `file` when it is absolute (`/x`, `C:\x`, `C:/x`), else `dir/file`.
+fn absolute(file: *String, dir: *String) -> String {
+    if file.startsWith("/") || (file.length() >= 2 && file.at(1) == b':') { return file.clone() }
+    local out = dir.clone()
+    out.push(b'/')
+    out.append(file)
+    return out
+}

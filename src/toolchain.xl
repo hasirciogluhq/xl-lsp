@@ -1,0 +1,94 @@
+// toolchain: finding and running the compiler for a file.
+//
+// The `xl` tool owns toolchain resolution (toolchain.toml, xlang.toml, xlang.lock, xlang.local.toml):
+// `xl env --json <file>` prints the compiler (`xlc`) and its `arguments` for that file, or a
+// `problem`. The server asks it and never repeats that logic. Without a usable `xl`, the fallback
+// is `$XLC` (else `xlc` on PATH) with the stdlib of `$XLANG_STD` when it is set.
+// `$XL` names the `xl` executable (default: `xl` on PATH).
+from "std" import String, Vec, Option, Stream, jsonPointerGet, jsonMembers, jsonText, format
+from "std/os/process" import Command, Stdio
+from "std/os/env" import get
+from "rpc" import raw, text
+
+/// How to check one file: the compiler, its arguments (without the file), and why the `xl` way
+/// failed, if it did.
+export class Checker {
+    xlc: String
+    args: Vec<String>
+    problem: String
+}
+
+/// The checker of the file `path` (absolute).
+export fn checker(path: *String) -> Checker {
+    local c = Checker()
+    local xl = Command(variable("XL", "xl"))
+    xl.arg(String("env"))
+    xl.arg(String("--json"))
+    xl.arg(path.clone())
+    xl.cwd(dirOf(path))
+    if xl.output().isNone() && xl.outText.startsWith("{") {
+        local out = xl.outText.clone()
+        local problem = text(&out, "/problem")
+        if problem.length() == 0 {
+            c.xlc = text(&out, "/xlc")
+            local at = jsonPointerGet(&out, &String("/arguments"))
+            for m in jsonMembers(&out, at.at) { c.args.push(jsonText(&out, m.at, m.end)) }
+            return c
+        }
+        c.problem = problem
+    } else {
+        c.problem = String("`xl env --json` did not run; set XL, or XLC and XLANG_STD")
+    }
+    c.xlc = variable("XLC", "xlc")
+    local std = variable("XLANG_STD", "")
+    if std.length() != 0 {
+        c.args.push(String("-M"))
+        c.args.push(format("std={}", &std))
+        c.args.push(String("--import"))
+        c.args.push(String("std"))
+        c.args.push(String("-DfeatureDefaultAllocator=true"))
+    }
+    return c
+}
+
+/// Runs `xlc <path> <args> --check --diag-format json --context 0` in the file's directory and
+/// returns its stderr (one JSON diagnostic per line).
+export fn check(c: *Checker, path: *String) -> String {
+    local cmd = Command(c.xlc.clone())
+    cmd.arg(path.clone())
+    for a in c.args { cmd.arg(a.clone()) }
+    for a in ["--check", "--diag-format", "json", "--context", "0"] { cmd.arg(String(*a)) }
+    cmd.cwd(dirOf(path))
+    if cmd.output().isSome() { return String() }
+    return cmd.errText.clone()
+}
+
+/// `text` formatted by `xl fmt --stdin` in the file's directory (so its xlang.toml `[fmt]` applies);
+/// None when the formatter fails (a syntax error, no `xl`).
+export fn formatText(path: *String, source: *String) -> Option<String> {
+    local cmd = Command(variable("XL", "xl"))
+    cmd.arg(String("fmt"))
+    cmd.arg(String("--stdin"))
+    cmd.cwd(dirOf(path))
+    cmd.stdin(Stdio.Piped)
+    cmd.stdout(Stdio.Piped)
+    cmd.stderr(Stdio.Null)
+    if cmd.start().isSome() { return Option.None }
+    cmd.inPipe.write(source)
+    local status = cmd.collect()
+    if !status.success { return Option.None }
+    return Option.Some(cmd.outText.clone())
+}
+
+/// The directory part of `path` (`.` when it has none).
+export fn dirOf(path: *String) -> String {
+    local cut = path.findLast("/")
+    local back = path.findLast("\\")
+    if back > cut { cut = back }
+    return cut <= 0 ? String(cut == 0 ? "/" : ".") : path.slice(0, cut as usize)
+}
+
+/// The environment variable `name`, else `fallback`.
+fn variable(name: str, fallback: str) -> String {
+    return get(&String(name)).unwrapOr(String(fallback))
+}

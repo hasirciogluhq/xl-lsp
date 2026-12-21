@@ -1,0 +1,50 @@
+name: ci
+
+# Builds xl-lsp and runs its unit and e2e tests on Linux and macOS with the released toolchain
+# pinned in toolchain.env, then cross-builds every release target from Linux (xlc links every
+# executable itself).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            host: linux_amd64
+          - os: ubuntu-24.04-arm
+            host: linux_arm64
+          - os: macos-14
+            host: darwin_arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/toolchain.sh ${{ matrix.host }} "$RUNNER_TEMP/tc"
+      - name: Unit
+        run: test/unit/run.sh "$XLC"
+      - name: E2E
+        run: test/e2e/run.sh "$XLC"
+
+  cross:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/toolchain.sh linux_amd64 "$RUNNER_TEMP/tc"
+      - name: Build every target
+        run: scripts/dist.sh "$RUNNER_TEMP/dist" 0.0.0-dev

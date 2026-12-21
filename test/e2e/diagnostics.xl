@@ -1,0 +1,56 @@
+// diagnostics: the server checks a real file with the real compiler and publishes what it reports,
+// then clears it once the file is fixed and saved, and formats the open text with `xl fmt`.
+//
+// The compiler comes from `xl env --json` (or `$XLC` with `$XLANG_STD`), as in the editor. The
+// formatter needs `xl` (`$XL`, else on PATH); without one, that step is skipped.
+from "std" import String, println, format
+from "std/io/fs" import fsWrite, fsRemove
+from "std/io/files" import makeDirAll, removeAll
+from "std/os/process" import id
+from "lsp/server" import Server
+from "lsp/uri" import pathToUri
+from "lsp/rpc" import quote
+
+@entry fn main() -> i32 {
+    local dir = format("/tmp/xl-lsp-e2e-{}", id() as i64)
+    makeDirAll(&dir)
+    defer removeAll(&dir)
+    local path = format("{}/main.xl", &dir)
+    local uri = pathToUri(&path)
+    local bad = String("@entry fn main() -> i32 {\n  return y\n}\n")
+    fsWrite(path.cstr(), bad.asStr())
+
+    local server = Server()
+    server.capture = true
+    server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"))
+    local open = format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"xlang\",\"version\":1,\"text\":{}}}}}}}",
+        &quote(uri.asStr()), &quote(bad.asStr()))
+    server.handle(&open)
+    local published = server.out.last()
+    if !published.contains("publishDiagnostics") || !published.contains("\"code\":\"E0706\"") || !published.contains("\"line\":1,\"character\":9") {
+        println("expected E0706 at 2:10, got: {}", published)
+        return 1
+    }
+
+    fsWrite(path.cstr(), "@entry fn main() -> i32 {\n    return 0\n}\n")
+    local save = format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}", &quote(uri.asStr()))
+    server.handle(&save)
+    if !server.out.last().contains("\"diagnostics\":[]") {
+        println("expected the diagnostics cleared, got: {}", server.out.last())
+        return 1
+    }
+
+    local formatting = format("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"options\":{{\"tabSize\":4,\"insertSpaces\":true}}}}}}", &quote(uri.asStr()))
+    server.handle(&formatting)
+    local edits = server.out.last()
+    if !edits.contains("\"id\":2") {
+        println("no formatting reply: {}", edits)
+        return 1
+    }
+    if edits.contains("newText") && !edits.contains("\\n    return y\\n") {
+        println("unexpected formatting: {}", edits)
+        return 1
+    }
+    println("e2e/diagnostics ok (formatting {})", edits.contains("newText") ? "checked" : "skipped: no xl")
+    return 0
+}

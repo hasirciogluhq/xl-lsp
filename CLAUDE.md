@@ -2,16 +2,19 @@
 
 ## What this repo is
 - The Language Server Protocol implementation for **xlang**, written in xlang. It stands as the `xl-lsp/` git submodule of `hasirciogluhq/xlang`.
-- **Skeleton state:** package manifest, library entry, binary entry and test harnesses exist; no protocol code. `src/main.xl` prints a hello-world line and exits.
-- `src/` holds exactly two files: `index.xl` (library) and `main.xl` (binary).
-- It is both a **library** (`src/index.xl`, re-exporting the areas) and a **binary** (`src/main.xl`, the only `@entry`).
+- Implemented: lifecycle, full text sync, diagnostics on open/save (`xlc --check` as a subprocess, flags from `xl env --json`), formatting (`xl fmt --stdin`). Hover, definition, completion and the rest need xlc as a library and are not implemented.
+- It is both a **library** (`src/index.xl`, re-exporting the modules) and a **binary** (`src/main.xl`, the only `@entry`).
 
 ## Layout
 - `xlang.toml`: `[package] name = "github.com/hasirciogluhq/xl-lsp"`, `root = "src"`.
-- `src/index.xl` is the library's public surface (empty in the skeleton); `src/main.xl` is the only `@entry`.
-- `test/unit/*.test.xl` end in `suiteRun` (`std/testing`); `test/e2e/*.xl` are programs with a non-zero exit on failure. Both have a `run.sh`.
+- `src/rpc.xl` framing and JSON access, `src/server.xl` the requests, `src/toolchain.xl` the xl/xlc subprocesses, `src/diagnostics.xl` the conversion, `src/uri.xl` URIs. The README layout table lists them; keep it in step.
+- `test/unit/*.test.xl` end in `suiteRun` (`std/testing`) and reach no OS call (the `Server` has a `capture` mode for this); `test/e2e/*.xl` run the real compiler. Both have a `run.sh`.
 
-## The compiler contract (for later work)
+## Releases
+- release-please on `main` (`release-please-config.json`, `.release-please-manifest.json`); commits are Conventional Commits. `VERSION` in `src/server.xl`, the manifest and `CHANGELOG.md` are set by release-please only.
+- CI and releases use the toolchain pinned in `toolchain.env` (`scripts/toolchain.sh`); `scripts/dist.sh` cross-builds every target from Linux.
+
+## The compiler contract
 - The compiler is **`xlc`**, one command: `xlc [options] main.xl [objects...] [-o out] [--emit=...]`. Type-check is `--check`; diagnostics for editors are `--diag-format json --context 0` (one JSON object per line on stderr).
 - Libraries: `-M NAME=DIR` and `--import SPEC`; stdlib `-M std=<dir> --import std -DfeatureDefaultAllocator=true`.
 - The server must call `xlc`/`xl` and never reimplement language semantics. Mirror `xl-vscode` (`environment.ts`, `project.ts`, `diagnostics.ts`) for toolchain resolution instead of inventing a second one.
@@ -21,7 +24,7 @@
 - Documentation of the language lives in `xlang-docs/`; this server is documented only in this repo's `README.md`, which must match the tree.
 
 ## Tooling
-- Build: `xlc src/main.xl -M std=<xl-std>/src --import std -DfeatureDefaultAllocator=true -o xl-lsp`.
+- Build: `xlc src/main.xl -M std=<xl-std> --import std -DfeatureDefaultAllocator=true -o xl-lsp`.
 - Test: `test/unit/run.sh [xlc]` and `test/e2e/run.sh [xlc]`; `XLANG_STD` overrides the standard library path.
 - `/xl-lsp`, `*.o`, `.xlang/` and `xlang.local.toml` are not committed.
 

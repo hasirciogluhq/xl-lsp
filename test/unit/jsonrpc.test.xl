@@ -1,16 +1,77 @@
-// jsonrpc: the JSON-RPC frame reader/writer of the LSP transport.
-//
-// Skeleton: one placeholder suite so the test runner has a file to build; real cases go
-// here as the framing and message code is written.
-from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue
+// jsonrpc: framing, JSON access, URIs, the diagnostic conversion and the lifecycle of the server.
+// Nothing here reaches the OS: the stream reads only its pending bytes and the server captures
+// what it would write.
+from "std" import String, Stream
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq, expectEqStr
+from "lsp/rpc" import readMessage, frame, raw, text, response
+from "lsp/uri" import uriToPath, pathToUri
+from "lsp/diagnostics" import convert, array
+from "lsp/server" import Server
 
 @entry fn main() -> i32 {
     local s: Suite
     suiteInit(&s)
-    test(&s, "skeleton", placeholder)
+    test(&s, "frame and read", frameAndRead)
+    test(&s, "json access", jsonAccess)
+    test(&s, "uri", uris)
+    test(&s, "diagnostics", diagnostics)
+    test(&s, "lifecycle", lifecycle)
     return suiteRun(&s)
 }
 
-fn placeholder(t: *T) {
-    expectTrue(t, true)
+fn frameAndRead(t: *T) {
+    local body = String("{\"id\":1}")
+    local framed = frame(&body)
+    expectEqStr(t, framed.asStr(), "Content-Length: 8\r\n\r\n{\"id\":1}")
+    local input = Stream(-1, false)
+    input.pending = String("Content-Type: x\r\ncontent-length: 2\r\n\r\n{}Content-Length: 8\r\n\r\n{\"id\":1}")
+    expectEqStr(t, readMessage(&input).unwrap().asStr(), "{}")
+    expectEqStr(t, readMessage(&input).unwrap().asStr(), "{\"id\":1}")
+    expectTrue(t, readMessage(&input).isNone())
+}
+
+fn jsonAccess(t: *T) {
+    local msg = String("{\"id\":\"a\\\"b\",\"params\":{\"n\":[1,2]}}")
+    expectEqStr(t, raw(&msg, "/id").asStr(), "\"a\\\"b\"")
+    expectEqStr(t, text(&msg, "/id").asStr(), "a\"b")
+    expectEqStr(t, raw(&msg, "/params/n/1").asStr(), "2")
+    expectEqStr(t, raw(&msg, "/missing").asStr(), "")
+    local id = String("7")
+    expectEqStr(t, response(&id, "null").asStr(), "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}")
+}
+
+fn uris(t: *T) {
+    expectEqStr(t, uriToPath(&String("file:///a%20b/c.xl")).asStr(), "/a b/c.xl")
+    expectEqStr(t, uriToPath(&String("file:///C:/x/y.xl")).asStr(), "C:/x/y.xl")
+    expectEqStr(t, uriToPath(&String("untitled:1")).asStr(), "")
+    expectEqStr(t, pathToUri(&String("/a b/c.xl")).asStr(), "file:///a%20b/c.xl")
+    expectEqStr(t, pathToUri(&String("C:\\x\\y.xl")).asStr(), "file:///C:/x/y.xl")
+}
+
+fn diagnostics(t: *T) {
+    local out = String("{\"code\":\"E0706\",\"severity\":\"error\",\"suppressed\":false,\"message\":\"unknown name `y`\",\"labels\":[{\"file\":\"m.xl\",\"line\":3,\"column\":10,\"endLine\":3,\"endColumn\":11,\"text\":\"not found\"}],\"notes\":[],\"detail\":\"\",\"reason\":\"\",\"fix\":\"declare it\"}\n")
+    out.append("{\"code\":\"W0401\",\"severity\":\"warning\",\"suppressed\":true,\"message\":\"x\",\"labels\":[],\"notes\":[],\"detail\":\"\",\"reason\":\"\",\"fix\":\"\"}\n")
+    out.append("{\"code\":\"E0001\",\"severity\":\"error\",\"suppressed\":false,\"message\":\"bad\",\"labels\":[{\"file\":\"/lib/o.xl\",\"line\":1,\"column\":1,\"endLine\":1,\"endColumn\":2,\"text\":\"\"}],\"notes\":[],\"detail\":\"\",\"reason\":\"\",\"fix\":\"\"}\n")
+    out.append("1 error(s), 0 warning(s)\n")
+    local files = convert(&out, &String("/p"), &String("/p/m.xl"))
+    expectEq(t, files.length() as i64, 2)
+    expectEqStr(t, files.get(0).path.asStr(), "/p/m.xl")
+    expectEqStr(t, array(&files.get(0).items).asStr(),
+        "[{\"range\":{\"start\":{\"line\":2,\"character\":9},\"end\":{\"line\":2,\"character\":10}},\"severity\":1,\"code\":\"E0706\",\"source\":\"xlc\",\"message\":\"unknown name `y`\\nnot found\\nfix: declare it\"}]")
+    expectEqStr(t, files.get(1).path.asStr(), "/lib/o.xl")
+}
+
+fn lifecycle(t: *T) {
+    local server = Server()
+    server.capture = true
+    expectEq(t, server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}")) as i64, -1)
+    expectTrue(t, server.out.get(0).contains("\"positionEncoding\":\"utf-8\""))
+    expectTrue(t, server.out.get(0).contains("\"documentFormattingProvider\":true"))
+    server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}"))
+    expectTrue(t, server.out.get(1).contains("-32601"))
+    server.handle(&String("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.xl\"},\"contentChanges\":[{\"text\":\"a\"}]}}"))
+    expectEq(t, server.out.length() as i64, 2)
+    server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"))
+    expectEqStr(t, server.out.get(2).asStr(), "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}")
+    expectEq(t, server.handle(&String("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")) as i64, 0)
 }

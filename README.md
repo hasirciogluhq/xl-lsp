@@ -5,43 +5,94 @@ The **Language Server Protocol** implementation for
 programming language with a self-hosted native compiler — written *in xlang
 itself*.
 
-> **Status: initial development (skeleton).** The project layout, package
-> manifest, build entry point and test harness exist. The protocol is **not
-> implemented** yet: there is no JSON-RPC loop, no diagnostics and no
-> completion. See [Status](#status).
-
-## What this is
-
-`xl-lsp` is a single source tree that builds two things:
-
-- **A library**, so other xlang code can embed the server:
-  `import "github.com/hasirciogluhq/xl-lsp"` reads `src/index.xl`.
-- **A binary**, `xl-lsp`: `src/main.xl`, the only `@entry`, which will run the
-  server over stdio (`Content-Length` framed JSON-RPC).
-
-Eventually an editor extension (Zed, VS Code) launches this binary and talks to
-it, instead of each extension re-implementing parsing. Today both editors parse
-source locally; this server is the common path that replaces that.
-
-## Status
-
-Initial development. What exists:
-
-- [x] Package manifest (`xlang.toml`, `root = "src"`)
-- [x] Library entry (`src/index.xl`) re-exporting the areas
-- [x] Binary entry (`src/main.xl`) — prints `hello world` and exits
-- [x] Test harnesses (`test/unit/run.sh`, `test/e2e/run.sh`) with placeholder suites
-
-Not implemented yet:
-
-- [ ] JSON-RPC 2.0 message reader/writer and `Content-Length` framing
-- [ ] LSP lifecycle (`initialize`, `initialized`, `shutdown`, `exit`)
-- [ ] `textDocument/publishDiagnostics` from `xlc --check --diag-format json`
-- [ ] Completion, hover and go-to-definition
-- [ ] Formatting and run/build/test code actions
-
-The compiler (`xlc`) is the authority for language semantics; the server calls
+The server speaks LSP 3.17 over stdio (`Content-Length` framed JSON-RPC 2.0).
+The compiler (`xlc`) is the authority for language semantics: the server runs
 it and never reimplements the type system.
+
+## Features
+
+| Feature | How |
+| --- | --- |
+| Diagnostics on open and save | `xlc <file> --check --diag-format json --context 0`, with the flags `xl env --json <file>` gives for that file (stdlib, packages, features). Errors in imported files are published for those files. The `detail`, `reason` and `fix` text of a diagnostic is part of its message. |
+| Formatting | `xl fmt --stdin` over the open text, in the file's directory (so `[fmt]` of `xlang.toml` applies). |
+| Text sync | Full document sync (`openClose`, `change: 1`, `save`). |
+| Position encoding | `utf-8` when the client offers it (LSP 3.17 `general.positionEncodings`); otherwise columns are exact for ASCII lines only. |
+
+Diagnostics come from the file **on disk**: they refresh when the file is
+opened or saved, not while typing (xlc reads files, not editor buffers).
+
+Not implemented yet: hover, go-to-definition, completion, references, rename,
+code actions. They need the compiler as a library (a query API over its
+resolved names and types) rather than a subprocess.
+
+## Install
+
+Download the archive for your OS from the
+[releases](https://github.com/hasirciogluhq/xl-lsp/releases) and put
+`xl-lsp` on `PATH`. `xl-lsp --version` prints the version.
+
+The server needs the xlang toolchain at run time:
+
+- `xl` on `PATH` (or `$XL`), with a compiler and stdlib installed
+  (`xl lc install`, `xl std install`). The server asks `xl env --json` which
+  compiler and flags a file uses.
+- Without `xl`: `$XLC` (else `xlc` on `PATH`) and `$XLANG_STD` (the stdlib
+  directory) are used directly. Formatting needs `xl`.
+
+## Editors
+
+Any LSP client starts the server as the command `xl-lsp` with no arguments,
+for files of the language `xlang` (`*.xl`). Example for Neovim:
+
+```lua
+vim.lsp.config('xl_lsp', { cmd = { 'xl-lsp' }, filetypes = { 'xlang' }, root_markers = { 'xlang.toml', '.git' } })
+vim.lsp.enable('xl_lsp')
+```
+
+## Layout
+
+| Path | Content |
+| --- | --- |
+| `xlang.toml` | Package manifest: `[package] root = "src"` |
+| `src/index.xl` | Library entry: re-exports the modules below |
+| `src/main.xl` | Binary entry (`@entry`): the `xl-lsp` executable |
+| `src/rpc.xl` | JSON-RPC framing (`Content-Length`), JSON access by pointer, messages |
+| `src/server.xl` | The lifecycle and the text document requests |
+| `src/toolchain.xl` | `xl env --json`, `xlc --check`, `xl fmt --stdin` |
+| `src/diagnostics.xl` | xlc JSON diagnostics to LSP diagnostics |
+| `src/uri.xl` | `file:` URIs to paths and back |
+| `test/unit/` | Unit suites (`*.test.xl`, `std/testing`, run with `run.sh`) |
+| `test/e2e/` | End-to-end programs (`*.xl`, run with `run.sh`) |
+| `scripts/toolchain.sh` | Fetches the toolchain pinned in `toolchain.env` |
+| `scripts/dist.sh` | Builds the release archives of every target |
+
+## Build
+
+```bash
+xlc src/main.xl -M std=<xl-std> --import std -DfeatureDefaultAllocator=true -o xl-lsp
+```
+
+With the toolchain installed, `xl build src/main.xl` resolves the standard
+library itself. xlc cross-builds every target from one host
+(`--target x86_64-linux|aarch64-linux|x86_64-apple-darwin|aarch64-apple-darwin|x86_64-pc-windows-msvc`).
+
+## Test
+
+```bash
+test/unit/run.sh [path/to/xlc]
+test/e2e/run.sh  [path/to/xlc]
+```
+
+`XLANG_STD` points either script at the standard library. The e2e test runs
+the real compiler: it needs `xl`, or `XLC` and `XLANG_STD`.
+
+## Releases
+
+Releases are made by [release-please](https://github.com/googleapis/release-please)
+from Conventional Commits on `main` (`feat: ...`, `fix: ...`). It keeps a
+release pull request open; merging it tags the release, and CI attaches the
+archives of every target and `checksums.txt`. CI uses the toolchain pinned in
+`toolchain.env`.
 
 ## Repositories
 
@@ -54,38 +105,6 @@ it and never reimplements the type system.
 | [xl-vscode](https://github.com/hasirciogluhq/xl-vscode) | the VS Code extension |
 | [xl-zed](https://github.com/hasirciogluhq/xl-zed) | the Zed extension |
 | **xl-lsp** | **this repository — the language server** |
-
-Documentation: <https://hasirciogluhq.github.io/xlang-docs/>.
-
-## Layout
-
-| Path | Content |
-| --- | --- |
-| `xlang.toml` | Package manifest: `[package] root = "src"` |
-| `src/index.xl` | Library entry: the package's public API |
-| `src/main.xl` | Binary entry (`@entry`): the `xl-lsp` executable |
-| `test/unit/` | Unit suites (`*.test.xl`, `std/testing`, run with `run.sh`) |
-| `test/e2e/` | End-to-end programs (`*.xl`, run with `run.sh`) |
-
-## Build
-
-```bash
-xlc src/main.xl -M std=<xl-std>/src --import std -DfeatureDefaultAllocator=true -o xl-lsp
-./xl-lsp
-```
-
-With the toolchain installed, `xl build src/main.xl` resolves the standard
-library itself.
-
-## Test
-
-```bash
-test/unit/run.sh [path/to/xlc]
-test/e2e/run.sh  [path/to/xlc]
-```
-
-`XLANG_STD` points either script at another standard library (default: `std`,
-resolved by the compiler/toolchain).
 
 ## Contributing
 

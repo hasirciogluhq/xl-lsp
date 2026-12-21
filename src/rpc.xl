@@ -1,0 +1,79 @@
+// rpc: the JSON-RPC 2.0 transport of the Language Server Protocol.
+//
+// A message is a header block and a JSON body. The header is `Name: value` lines ended by an empty
+// line; only `Content-Length` (the body size in bytes) is read, other headers are skipped.
+// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#baseProtocol
+// https://www.jsonrpc.org/specification
+from "std" import String, Option, Stream, JsonWriter, jsonPointerGet, jsonText, toU64, format, trim
+
+/// The body of the next message on `input`; None at end-of-file or on a header without a usable
+/// `Content-Length`.
+export fn readMessage(input: *Stream) -> Option<String> {
+    local length: u64 = 0
+    local seen = false
+    while true {
+        local line = input.readLine()
+        if line.isNone() { return Option.None }
+        local text = line.unwrap()
+        if text.length() == 0 { break }
+        local colon = text.find(":")
+        if colon < 0 { continue }
+        local name = text.slice(0, colon as usize)
+        if name.equalsIgnoreCase("Content-Length") {
+            local value = trim(text.slice(colon as usize + 1, text.length() - colon as usize - 1).asStr())
+            seen = toU64(&value, &length)
+        }
+    }
+    if !seen { return Option.None }
+    while (input.pending.length() as u64) < length {
+        if input.fill() <= 0 { return Option.None }
+    }
+    local n = length as usize
+    local body = input.pending.slice(0, n)
+    input.pending = input.pending.slice(n, input.pending.length() - n)
+    return Option.Some(body)
+}
+
+/// `body` with its `Content-Length` header, ready to write.
+export fn frame(body: *String) -> String {
+    local out = format("Content-Length: {}\r\n\r\n", body.length() as u64)
+    out.append(body)
+    return out
+}
+
+/// The raw JSON text at the JSON Pointer `ptr` (RFC 6901) of `msg`; empty when it is absent.
+export fn raw(msg: *String, ptr: str) -> String {
+    local p = String(ptr)
+    local s = jsonPointerGet(msg, &p)
+    return msg.slice(s.at, s.end - s.at)
+}
+
+/// The decoded JSON string at `ptr` of `msg`; empty when it is absent or not a string.
+export fn text(msg: *String, ptr: str) -> String {
+    local p = String(ptr)
+    local s = jsonPointerGet(msg, &p)
+    return jsonText(msg, s.at, s.end)
+}
+
+/// A JSON string literal of `s`.
+export fn quote(s: str) -> String {
+    local w = JsonWriter()
+    w.valueString(s)
+    return w.out.clone()
+}
+
+/// A response to the request `id` (raw JSON) with the raw JSON `result`.
+export fn response(id: *String, result: str) -> String {
+    return format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", id, result)
+}
+
+/// An error response to the request `id`.
+export fn errorResponse(id: *String, code: i64, message: str) -> String {
+    local m = quote(message)
+    return format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{},\"message\":{}}}}}", id, code, &m)
+}
+
+/// A notification of `method` with the raw JSON `params`.
+export fn notification(method: str, params: *String) -> String {
+    return format("{{\"jsonrpc\":\"2.0\",\"method\":\"{}\",\"params\":{}}}", method, params)
+}
