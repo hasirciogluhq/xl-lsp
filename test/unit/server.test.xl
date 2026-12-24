@@ -5,6 +5,7 @@ from "std" import String
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq, expectEqStr
 from "lsp/uri" import uriToPath, pathToUri
 from "lsp/diagnostics" import convert, array
+from "lsp/semantic" import rows, hover, locations, completions, byteColumn
 from "lsp/server" import Server
 
 @entry fn main() -> i32 {
@@ -12,6 +13,8 @@ from "lsp/server" import Server
     suiteInit(&s)
     test(&s, "uri", uris)
     test(&s, "diagnostics", diagnostics)
+    test(&s, "query rows", queryRows)
+    test(&s, "position encodings", positions)
     test(&s, "lifecycle", lifecycle)
     return suiteRun(&s)
 }
@@ -37,12 +40,46 @@ fn diagnostics(t: *T) {
     expectEqStr(t, files.get(1).path.asStr(), "/lib/o.xl")
 }
 
+fn queryRows(t: *T) {
+    local out = String("{\"kind\":\"function\",\"name\":\"add\",\"signature\":\"fn add(a: i32)\",\"type\":\"\",\"module\":\"m\",\"doc\":\"Adds.\",\"file\":\"m.xl\",\"line\":3,\"column\":4,\"endLine\":3,\"endColumn\":7}\n")
+    out.append("{\"kind\":\"keyword\",\"name\":\"as\",\"signature\":\"\",\"type\":\"\",\"module\":\"\",\"doc\":\"\"}\n")
+    local list = rows(&out)
+    expectEq(t, list.length() as i64, 2)
+    expectEqStr(t, hover(&list).asStr(),
+        "{\"contents\":{\"kind\":\"markdown\",\"value\":\"```xlang\\nfn add(a: i32)\\n```\\n\\nAdds.\\n\\n---\\n\\n```xlang\\nkeyword as\\n```\"}}")
+    // A row without a place has no location.
+    expectEqStr(t, locations(&list, &String("/p")).asStr(),
+        "[{\"uri\":\"file:///p/m.xl\",\"range\":{\"start\":{\"line\":2,\"character\":3},\"end\":{\"line\":2,\"character\":6}}}]")
+    expectEqStr(t, completions(&list).asStr(),
+        "[{\"label\":\"add\",\"kind\":3,\"sortText\":\"0add\",\"detail\":\"fn add(a: i32)\",\"documentation\":{\"kind\":\"markdown\",\"value\":\"Adds.\"}},{\"label\":\"as\",\"kind\":14,\"sortText\":\"1as\"}]")
+    // An older compiler prints nothing.
+    local none = rows(&String(""))
+    expectEqStr(t, hover(&none).asStr(), "null")
+    expectEqStr(t, locations(&none, &String("/p")).asStr(), "[]")
+    expectEqStr(t, completions(&none).asStr(), "[]")
+}
+
+fn positions(t: *T) {
+    // é is 2 bytes and 1 unit, 😀 is 4 bytes and 2 units.
+    local text = String("a\né😀b\n")
+    expectEq(t, byteColumn(&text, 1, 3, false) as i64, 6)
+    expectEq(t, byteColumn(&text, 1, 6, true) as i64, 6)
+    expectEq(t, byteColumn(&text, 1, 99, false) as i64, 7)
+    expectEq(t, byteColumn(&text, 9, 1, false) as i64, 0)
+}
+
 fn lifecycle(t: *T) {
     local server = Server()
     server.capture = true
     expectEq(t, server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}")) as i64, -1)
     expectTrue(t, server.out.get(0).contains("\"positionEncoding\":\"utf-8\""))
-    expectTrue(t, server.out.get(0).contains("\"documentFormattingProvider\":true"))
+    for name in ["documentFormattingProvider", "hoverProvider", "definitionProvider", "completionProvider"] {
+        expectTrue(t, server.out.get(0).contains(*name))
+    }
+    // A document that is not open has no answer, and no compiler runs.
+    server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///no.xl\"},\"position\":{\"line\":0,\"character\":0}}}"))
+    expectEqStr(t, server.out.last().asStr(), "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":null}")
+    server.out.pop()
     server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}"))
     expectTrue(t, server.out.get(1).contains("-32601"))
     server.handle(&String("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.xl\"},\"contentChanges\":[{\"text\":\"a\"}]}}"))

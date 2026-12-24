@@ -77,7 +77,7 @@ fn diagnostic(d: *Message) -> String {
 }
 
 /// `{"line":l,"character":c}` under `name`, from 1-based compiler numbers (0 when absent).
-fn position(w: *JsonWriter, name: str, line: u64, column: u64) {
+export fn position(w: *JsonWriter, name: str, line: u64, column: u64) {
     w.key(name)
     w.beginObject()
     w.key("line")
@@ -87,7 +87,8 @@ fn position(w: *JsonWriter, name: str, line: u64, column: u64) {
     w.endObject()
 }
 
-fn number(d: *Message, ptr: str) -> u64 {
+/// The number at `ptr`, 0 when there is none.
+export fn number(d: *Message, ptr: str) -> u64 {
     local n: u64 = 0
     local t = d.raw(ptr)
     toU64(&t, &n)
@@ -102,7 +103,7 @@ fn block(message: *String, d: *Message, name: str) {
 }
 
 /// `file` when it is absolute (`/x`, `C:\x`, `C:/x`), else `dir/file`.
-fn absolute(file: *String, dir: *String) -> String {
+export fn absolute(file: *String, dir: *String) -> String {
     if file.startsWith("/") || (file.length() >= 2 && file.at(1) == b':') { return file.clone() }
     local out = dir.clone()
     out.push(b'/')

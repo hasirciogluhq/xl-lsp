@@ -14,16 +14,22 @@ it and never reimplements the type system.
 | Feature | How |
 | --- | --- |
 | Diagnostics on open and save | `xlc <file> --check --diag-format json --context 0`, with the flags `xl env --json <file>` gives for that file (stdlib, packages, features). Errors in imported files are published for those files. The `detail`, `reason` and `fix` text of a diagnostic is part of its message. |
+| Hover | The declaration, its type and its doc comment (`xlc --query symbol`). |
+| Go to definition | Names, members, methods, overloads, imports and modules, in the program, its packages and the stdlib (`xlc --query symbol`). |
+| Completion | Members after `.`, names in scope, types, fields of a struct literal, enum members, names of an import; also in unfinished code (`xlc --query complete`). |
 | Formatting | `xl fmt --stdin` over the open text, in the file's directory (so `[fmt]` of `xlang.toml` applies). |
 | Text sync | Full document sync (`openClose`, `change: 1`, `save`). |
-| Position encoding | `utf-8` when the client offers it (LSP 3.17 `general.positionEncodings`); otherwise columns are exact for ASCII lines only. |
+| Position encoding | `utf-8` when the client offers it (LSP 3.17 `general.positionEncodings`), else UTF-16. With UTF-16 the columns the server sends are exact for ASCII lines only. |
+
+Hover, definition and completion read the **open text** of the file they are
+asked about and the other files from disk. They need an `xlc` with `--query`
+([docs/query.md](https://github.com/hasirciogluhq/xlc/blob/main/docs/query.md));
+with an older one they answer nothing and the other features work.
 
 Diagnostics come from the file **on disk**: they refresh when the file is
-opened or saved, not while typing (xlc reads files, not editor buffers).
+opened or saved, not while typing.
 
-Not implemented yet: hover, go-to-definition, completion, references, rename,
-code actions. They need the compiler as a library (a query API over its
-resolved names and types) rather than a subprocess.
+Not implemented yet: references, rename, code actions, signature help.
 
 ## Install
 
@@ -57,8 +63,9 @@ vim.lsp.enable('xl_lsp')
 | `src/index.xl` | Library entry: re-exports the modules below |
 | `src/main.xl` | Binary entry (`@entry`): the `xl-lsp` executable |
 | `src/server.xl` | The lifecycle and the text document requests |
-| `src/toolchain.xl` | `xl env --json`, `xlc --check`, `xl fmt --stdin` |
+| `src/toolchain.xl` | `xl env --json`, `xlc --check`, `xlc --query`, `xl fmt --stdin` |
 | `src/diagnostics.xl` | xlc JSON diagnostics to LSP diagnostics |
+| `src/semantic.xl` | `xlc --query` rows to hovers, locations and completion items |
 | `src/uri.xl` | `file:` URIs to paths and back |
 | `test/unit/` | Unit suites (`*.test.xl`, `std/testing`, run with `run.sh`) |
 | `test/e2e/` | End-to-end programs (`*.xl`, run with `run.sh`) |

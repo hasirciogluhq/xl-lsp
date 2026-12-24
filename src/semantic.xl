@@ -1,0 +1,142 @@
+// semantic: `xlc --query` output to the results of hover, definition and completion.
+//
+// xlc writes one JSON object per line on stdout: `kind`, `name`, `signature`, `type`, `module`,
+// `doc`, and the place of the declaration when it has one: `file`, 1-based `line`/`column` (bytes),
+// exclusive `endLine`/`endColumn`.
+// https://github.com/hasirciogluhq/xlc/blob/main/docs/query.md
+from "std" import String, Vec, JsonWriter, format, join
+from "github.com/hasirciogluhq/xl-jsonrpc" import Message
+from "diagnostics" import position, number, absolute
+from "uri" import pathToUri
+
+/// The rows of a query answer.
+export fn rows(out: *String) -> Vec<Message> {
+    local list = Vec<Message>()
+    for line in out.lines() {
+        if line.startsWith("{") { list.push(Message(line.clone())) }
+    }
+    return list
+}
+
+/// The `Hover` of `list`, a block per row; `null` when there is none.
+/// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#hover
+export fn hover(list: *Vec<Message>) -> String {
+    if list.length() == 0 { return String("null") }
+    local blocks = Vec<String>()
+    for row in list { blocks.push(markdown(row)) }
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("contents")
+    markup(&w, join(&blocks, "\n\n---\n\n").asStr())
+    w.endObject()
+    return w.out.clone()
+}
+
+/// The `Location[]` of the rows that have a place. A relative path is taken from `dir`.
+export fn locations(list: *Vec<Message>, dir: *String) -> String {
+    local w = JsonWriter()
+    w.beginArray()
+    for row in list {
+        local file = row.string("/file")
+        if file.length() == 0 { continue }
+        w.beginObject()
+        w.key("uri")
+        w.valueString(pathToUri(&absolute(&file, dir)).asStr())
+        w.key("range")
+        w.beginObject()
+        position(&w, "start", number(row, "/line"), number(row, "/column"))
+        position(&w, "end", number(row, "/endLine"), number(row, "/endColumn"))
+        w.endObject()
+        w.endObject()
+    }
+    w.endArray()
+    return w.out.clone()
+}
+
+/// The `CompletionItem[]` of the rows. The client filters them by what is typed.
+/// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#completionItem
+export fn completions(list: *Vec<Message>) -> String {
+    local w = JsonWriter()
+    w.beginArray()
+    for row in list {
+        local kind = row.string("/kind")
+        local name = row.string("/name")
+        local signature = row.string("/signature")
+        local doc = row.string("/doc")
+        w.beginObject()
+        w.key("label")
+        w.valueString(name.asStr())
+        w.key("kind")
+        w.valueInt(itemKind(kind.asStr()))
+        // Keywords come after the names of the program.
+        w.key("sortText")
+        w.valueString(format("{}{}", kind.equals("keyword") ? "1" : "0", &name).asStr())
+        if signature.length() != 0 {
+            w.key("detail")
+            w.valueString(signature.asStr())
+        }
+        if doc.length() != 0 {
+            w.key("documentation")
+            markup(&w, doc.asStr())
+        }
+        w.endObject()
+    }
+    w.endArray()
+    return w.out.clone()
+}
+
+/// The signature as code, then the doc comment.
+fn markdown(row: *Message) -> String {
+    local signature = row.string("/signature")
+    local kind = row.string("/kind")
+    if signature.length() == 0 {
+        signature = format("{} {}", &kind, &row.string(kind.equals("module") ? "/module" : "/name"))
+    }
+    local out = format("```xlang\n{}\n```", &signature)
+    local doc = row.string("/doc")
+    if doc.length() != 0 { out.append(format("\n\n{}", &doc)) }
+    return out
+}
+
+/// A `MarkupContent` value.
+fn markup(w: *JsonWriter, text: str) {
+    w.beginObject()
+    w.key("kind")
+    w.valueString("markdown")
+    w.key("value")
+    w.valueString(text)
+    w.endObject()
+}
+
+/// The kinds of the rows, each at its LSP `CompletionItemKind`.
+const ITEM_KINDS: [str; 26] = ["", "", "method", "function", "", "field", "variable", "class", "interface", "module",
+    "", "", "", "enum", "keyword", "", "", "", "", "", "enumMember", "constant", "struct", "", "", "typeParameter"]
+
+/// The `CompletionItemKind` of a row kind. The protocol has none for an alias or a macro.
+fn itemKind(kind: str) -> i64 {
+    for k, i in ITEM_KINDS {
+        if *k == kind { return i as i64 }
+    }
+    return kind == "macro" ? 3 : 7
+}
+
+/// The byte offset in its line, from 0, of the LSP `character` in line `line` (from 0) of `text`:
+/// itself with `utf8`, else a count of UTF-16 units.
+export fn byteColumn(text: *String, line: u64, character: u64, utf8: bool) -> u64 {
+    if utf8 { return character }
+    local at: usize = 0
+    local n: u64 = 0
+    while n < line && at < text.length() {
+        if text.at(at) == b'\n' { n++ }
+        at++
+    }
+    local start = at
+    local units: u64 = 0
+    while units < character && at < text.length() && text.at(at) != b'\n' {
+        // A lead byte tells the length; four bytes are a surrogate pair.
+        local lead = text.at(at)
+        units += lead >= 0xf0 ? 2 : 1
+        at += lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
+    }
+    return (at - start) as u64
+}

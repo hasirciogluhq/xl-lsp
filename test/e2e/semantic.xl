@@ -1,0 +1,59 @@
+// semantic: hover, definition and completion of the real compiler, over text that is only in the
+// editor: the file on disk is empty.
+//
+// The compiler comes from `xl env --json` (or `$XLC` with `$XLANG_STD`), as in the editor. One
+// older than `--query` answers nothing; the test is skipped then.
+from "std" import String, println, format
+from "std/io/fs" import fsWrite
+from "std/io/files" import makeDirAll, removeAll
+from "std/os/process" import id, Command
+from "lsp/server" import Server
+from "lsp/toolchain" import checker
+from "lsp/uri" import pathToUri
+from "github.com/hasirciogluhq/xl-jsonrpc" import quote
+
+/// The reply to `method` at `line`:`character` (from 0).
+fn ask(server: *Server, uri: *String, method: str, line: i32, character: i32) -> String {
+    server.handle(&format("{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/{}\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{},\"character\":{}}}}}}}",
+        method, &quote(uri.asStr()), line, character))
+    return server.out.last().clone()
+}
+
+fn expect(what: str, reply: *String, part: str) -> bool {
+    if reply.contains(part) { return true }
+    println("{}: expected {}, got: {}", what, part, reply)
+    return false
+}
+
+@entry fn main() -> i32 {
+    local dir = format("/tmp/xl-lsp-e2e-semantic-{}", id() as i64)
+    makeDirAll(&dir)
+    defer removeAll(&dir)
+    local path = format("{}/main.xl", &dir)
+    local uri = pathToUri(&path)
+    fsWrite(path.cstr(), "")
+
+    local help = Command(checker(&path).xlc.clone())
+    help.arg(String("--help"))
+    help.output()
+    if !help.outText.contains("--query") {
+        println("e2e/semantic skipped: the compiler has no --query")
+        return 0
+    }
+
+    local server = Server()
+    server.capture = true
+    server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"))
+    local source = "struct P { x: i32 }\n\n/// Twice.\nfn twice(p: P) -> i32 { return p.x * 2 }\n\n@entry fn main() -> i32 {\n    local p = P { x: 1 }\n    local k = \"é\".len as i32 + twice(p)\n    p.\n}\n"
+    server.handle(&format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"xlang\",\"version\":1,\"text\":{}}}}}}}",
+        &quote(uri.asStr()), &quote(source)))
+
+    // Character 31 is the start of `twice` in UTF-16 units, one less than in bytes.
+    local ok = expect("hover", &ask(&server, &uri, "hover", 7, 31), "fn twice(p: P) -> i32\\n```\\n\\nTwice.")
+    ok = expect("definition", &ask(&server, &uri, "definition", 7, 31),
+        "/main.xl\",\"range\":{\"start\":{\"line\":3,\"character\":3},\"end\":{\"line\":3,\"character\":8}}") && ok
+    ok = expect("completion", &ask(&server, &uri, "completion", 8, 6), "\"label\":\"x\",\"kind\":5") && ok
+    if !ok { return 1 }
+    println("e2e/semantic ok")
+    return 0
+}

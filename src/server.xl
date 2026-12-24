@@ -4,6 +4,7 @@
 //   textDocument/didOpen, didChange, didClose    the open documents (full text sync)
 //   textDocument/didOpen, didSave                diagnostics from `xlc --check` (the file on disk)
 //   textDocument/formatting                      `xl fmt --stdin` over the open text
+//   textDocument/hover, definition, completion   `xlc --query` over the open text
 // Positions are byte columns; the server announces `positionEncoding: utf-8` when the client offers
 // it (LSP 3.17), otherwise columns are exact for ASCII lines only.
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
@@ -11,8 +12,9 @@ from "std" import String, Vec, Stream, stdin, print, format
 from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, frame, Message, Kind, quote, response, errorResponse,
     notification, METHOD_NOT_FOUND, INVALID_REQUEST
 from "uri" import uriToPath, pathToUri
-from "toolchain" import checker, check, formatText, dirOf
-from "diagnostics" import convert, array
+from "toolchain" import Checker, checker, check, query, formatText, dirOf
+from "diagnostics" import convert, array, number
+from "semantic" import rows, hover, locations, completions, byteColumn
 
 /// The server's version, sent in `serverInfo`.
 export const VERSION: str = "0.2.0" // x-release-please-version
@@ -22,6 +24,7 @@ class Document {
     uri: String
     text: String
     related: Vec<String>
+    checker: Checker ///< the compiler of the last check; the queries between two checks use it
 }
 
 export class Server {
@@ -65,6 +68,13 @@ export class Server {
             }
         } else if method.equals("textDocument/formatting") {
             self.send(response(id, self.format(&uri).asStr()))
+        } else if method.equals("textDocument/hover") {
+            self.send(response(id, hover(&rows(&self.ask(&msg, &uri, "symbol"))).asStr()))
+        } else if method.equals("textDocument/definition") {
+            local dir = dirOf(&uriToPath(&uri))
+            self.send(response(id, locations(&rows(&self.ask(&msg, &uri, "symbol")), &dir).asStr()))
+        } else if method.equals("textDocument/completion") {
+            self.send(response(id, completions(&rows(&self.ask(&msg, &uri, "complete"))).asStr()))
         } else if msg.kind == Kind.Request {
             self.send(errorResponse(id, METHOD_NOT_FOUND, format("unhandled method {}", method).asStr()))
         }
@@ -114,10 +124,24 @@ export class Server {
         }
         self.publish(uri, &own)
         local doc = self.docs.get(i as usize)
+        doc.checker = c
         for old in doc.related {
             if !related.contains(old) { self.publish(&pathToUri(old), &String("[]")) }
         }
         doc.related = related
+    }
+
+    /// What the compiler answers to the query `kind` at the position of `msg` in the open text of
+    /// `uri`; empty when the document is not open.
+    fn ask(self, msg: *Message, uri: *String, kind: str) -> String {
+        local path = uriToPath(uri)
+        local i = self.find(uri)
+        if path.length() == 0 || i < 0 { return String() }
+        local doc = self.docs.get(i as usize)
+        if doc.checker.xlc.length() == 0 { doc.checker = checker(&path) }
+        local line = number(msg, "/params/position/line")
+        local column = byteColumn(&doc.text, line, number(msg, "/params/position/character"), self.utf8)
+        return query(&doc.checker, &path, &doc.text, kind, line + 1, column + 1)
     }
 
     /// The `TextEdit[]` that formats the open text of `uri` (empty when nothing changes or the
@@ -169,7 +193,7 @@ export class Server {
 /// The `InitializeResult`.
 fn capabilities(utf8: bool) -> String {
     local encoding = utf8 ? "\"positionEncoding\":\"utf-8\"," : ""
-    return format("{{\"capabilities\":{{{}\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"documentFormattingProvider\":true}},\"serverInfo\":{{\"name\":\"xl-lsp\",\"version\":\"{}\"}}}}",
+    return format("{{\"capabilities\":{{{}\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"xl-lsp\",\"version\":\"{}\"}}}}",
         encoding, VERSION)
 }
 

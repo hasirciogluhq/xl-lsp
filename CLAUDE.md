@@ -2,13 +2,13 @@
 
 ## What this repo is
 - The Language Server Protocol implementation for **xlang**, written in xlang. It stands as the `xl-lsp/` git submodule of `hasirciogluhq/xlang`.
-- Implemented: lifecycle, full text sync, diagnostics on open/save (`xlc --check` as a subprocess, flags from `xl env --json`), formatting (`xl fmt --stdin`). Hover, definition, completion and the rest need xlc as a library and are not implemented.
+- Implemented: lifecycle, full text sync, diagnostics on open/save (`xlc --check` as a subprocess, flags from `xl env --json`), formatting (`xl fmt --stdin`), hover, definition and completion (`xlc --query` over the open text, xlc `docs/query.md`). References, rename, code actions and signature help are not implemented; what they need goes into `xlc --query`, not here.
 - It is both a **library** (`src/index.xl`, re-exporting the modules) and a **binary** (`src/main.xl`, the only `@entry`).
 
 ## Layout
 - `xlang.toml`: `[package] name = "github.com/hasirciogluhq/xl-lsp"`, `root = "src"`.
 - JSON-RPC (framing, messages) comes from the package `github.com/hasirciogluhq/xl-jsonrpc` (`xlang.toml`, exact tag). A reusable library std lacks goes into its own `xl-<name>` repo the same way.
-- `src/server.xl` the requests, `src/toolchain.xl` the xl/xlc subprocesses, `src/diagnostics.xl` the conversion, `src/uri.xl` URIs. The README layout table lists them; keep it in step.
+- `src/server.xl` the requests, `src/toolchain.xl` the xl/xlc subprocesses, `src/diagnostics.xl` and `src/semantic.xl` the conversions, `src/uri.xl` URIs. The README layout table lists them; keep it in step.
 - `test/unit/*.test.xl` end in `suiteRun` (`std/testing`) and reach no OS call (the `Server` has a `capture` mode for this); `test/e2e/*.xl` run the real compiler. Both have a `run.sh`.
 
 ## Releases
