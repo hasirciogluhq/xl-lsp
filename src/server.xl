@@ -5,8 +5,8 @@
 //   textDocument/didOpen, didSave                diagnostics from `xlc --check` (the file on disk)
 //   textDocument/formatting                      `xl fmt --stdin` over the open text
 //   textDocument/hover, definition, completion   `xlc --query` over the open text
-// Positions are byte columns; the server announces `positionEncoding: utf-8` when the client offers
-// it (LSP 3.17), otherwise columns are exact for ASCII lines only.
+// Columns are UTF-16 units, or bytes when the client offers `utf-8` (LSP 3.17): the server then
+// announces `positionEncoding: utf-8` (positions.xl).
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
 from "std" import String, Vec, Stream, stdin, print, format
 from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, frame, Message, Kind, quote, response, errorResponse,
@@ -14,7 +14,8 @@ from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, frame, Message, K
 from "uri" import uriToPath, pathToUri
 from "toolchain" import Checker, checker, check, query, formatText, dirOf
 from "diagnostics" import convert, array, number
-from "semantic" import rows, hover, locations, completions, byteColumn
+from "semantic" import rows, hover, locations, completions
+from "positions" import Columns, byteColumn, units
 
 /// The server's version, sent in `serverInfo`.
 export const VERSION: str = "0.2.0" // x-release-please-version
@@ -71,8 +72,12 @@ export class Server {
         } else if method.equals("textDocument/hover") {
             self.send(response(id, hover(&rows(&self.ask(&msg, &uri, "symbol"))).asStr()))
         } else if method.equals("textDocument/definition") {
-            local dir = dirOf(&uriToPath(&uri))
-            self.send(response(id, locations(&rows(&self.ask(&msg, &uri, "symbol")), &dir).asStr()))
+            local path = uriToPath(&uri)
+            local columns = Columns(self.utf8)
+            local i = self.find(&uri)
+            // The compiler read the open text of this file, and the others from the disk.
+            if i >= 0 { columns.add(&path, &self.docs.get(i as usize).text) }
+            self.send(response(id, locations(&rows(&self.ask(&msg, &uri, "symbol")), &dirOf(&path), &columns).asStr()))
         } else if method.equals("textDocument/completion") {
             self.send(response(id, completions(&rows(&self.ask(&msg, &uri, "complete"))).asStr()))
         } else if msg.kind == Kind.Request {
@@ -111,7 +116,7 @@ export class Server {
         local c = checker(&path)
         if c.problem.length() != 0 { self.log(c.problem.asStr()) }
         local output = check(&c, &path)
-        local files = convert(&output, &dirOf(&path), &path)
+        local files = convert(&output, &dirOf(&path), &path, &Columns(self.utf8))
         local own = String("[]")
         local related = Vec<String>()
         for f in files {
@@ -156,15 +161,14 @@ export class Server {
         if result.equals(source) { return String("[]") }
         // One edit over the whole text: from the start to the end of its last line.
         local lines: u64 = 0
-        local last: u64 = 0
+        local start: usize = 0
         for k in 0..source.length() {
             if source.at(k) == b'\n' {
                 lines++
-                last = 0
-            } else {
-                last++
+                start = k + 1
             }
         }
+        local last = self.utf8 ? (source.length() - start) as u64 : units(source, start, source.length())
         local newText = quote(result.asStr())
         return format("[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]",
             lines, last, &newText)
