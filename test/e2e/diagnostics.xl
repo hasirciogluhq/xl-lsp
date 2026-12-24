@@ -17,7 +17,7 @@ from "github.com/hasirciogluhq/xl-jsonrpc" import quote
     defer removeAll(&dir)
     local path = format("{}/main.xl", &dir)
     local uri = pathToUri(&path)
-    local bad = String("@entry fn main() -> i32 {\n  return y\n}\n")
+    local bad = String("@entry fn main() -> i32 {\n  return \"ş\".len as i32 + y\n}\n")
     fsWrite(path.cstr(), bad.asStr())
 
     local server = Server()
@@ -27,8 +27,8 @@ from "github.com/hasirciogluhq/xl-jsonrpc" import quote
         &quote(uri.asStr()), &quote(bad.asStr()))
     server.handle(&open)
     local published = server.out.last()
-    if !published.contains("publishDiagnostics") || !published.contains("\"code\":\"E0706\"") || !published.contains("\"line\":1,\"character\":9") {
-        println("expected E0706 at 2:10, got: {}", published)
+    if !published.contains("publishDiagnostics") || !published.contains("\"code\":\"E0706\"") || !published.contains("\"line\":1,\"character\":26") {
+        println("expected E0706 at line 1, UTF-16 character 26, got: {}", published)
         return 1
     }
 
@@ -47,7 +47,7 @@ from "github.com/hasirciogluhq/xl-jsonrpc" import quote
         println("no formatting reply: {}", edits)
         return 1
     }
-    if edits.contains("newText") && !edits.contains("\\n    return y\\n") {
+    if edits.contains("newText") && !edits.contains(".len as i32 + y\\n}") {
         println("unexpected formatting: {}", edits)
         return 1
     }

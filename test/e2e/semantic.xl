@@ -44,7 +44,7 @@ fn expect(what: str, reply: *String, part: str) -> bool {
     local server = Server()
     server.capture = true
     server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"))
-    local source = "struct P { x: i32 }\n\n/// Twice.\nfn twice(p: P) -> i32 { return p.x * 2 }\n\n@entry fn main() -> i32 {\n    local p = P { x: 1 }\n    local k = \"é\".len as i32 + twice(p)\n    p.\n}\n"
+    local source = "struct P { x: i32 }\n\n/// Twice.\nfn twice(p: P) -> i32 { return p.x * 2 }\n\n@entry fn main() -> i32 {\n    local p = P { x: 1 }\n    local k = \"é\".len as i32 + twice(p)\n    if \"şş\".len > 0 { local q = 5 }\n    p.\n}\n"
     server.handle(&format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"xlang\",\"version\":1,\"text\":{}}}}}}}",
         &quote(uri.asStr()), &quote(source)))
 
@@ -52,7 +52,10 @@ fn expect(what: str, reply: *String, part: str) -> bool {
     local ok = expect("hover", &ask(&server, &uri, "hover", 7, 31), "fn twice(p: P) -> i32\\n```\\n\\nTwice.")
     ok = expect("definition", &ask(&server, &uri, "definition", 7, 31),
         "/main.xl\",\"range\":{\"start\":{\"line\":3,\"character\":3},\"end\":{\"line\":3,\"character\":8}}") && ok
-    ok = expect("completion", &ask(&server, &uri, "completion", 8, 6), "\"label\":\"x\",\"kind\":5") && ok
+    // The reply counts UTF-16 units too.
+    ok = expect("definition", &ask(&server, &uri, "definition", 8, 28),
+        "\"start\":{\"line\":8,\"character\":28},\"end\":{\"line\":8,\"character\":29}") && ok
+    ok = expect("completion", &ask(&server, &uri, "completion", 9, 6), "\"label\":\"x\",\"kind\":5") && ok
     if !ok { return 1 }
     println("e2e/semantic ok")
     return 0

@@ -1,0 +1,98 @@
+// positions: the columns of the compiler and of the client.
+//
+// xlc counts bytes. A client counts UTF-16 units unless it offered `utf-8` (LSP 3.17
+// `general.positionEncodings`), so a column after a character that is not ASCII differs, and only
+// the text of the line tells by how much.
+// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#positionEncodingKind
+from "std" import String, Vec, JsonWriter
+from "std/io/fs" import fsReadAllString
+
+/// The number of UTF-16 units in the bytes `from_..to` of `text`.
+export fn units(text: *String, from_: usize, to: usize) -> u64 {
+    local n: u64 = 0
+    for i in from_..to {
+        local c = text.at(i)
+        // Each character is counted at its lead byte; one of four bytes is a surrogate pair.
+        if c < 0x80 || c >= 0xc0 { n += c >= 0xf0 ? 2 : 1 }
+    }
+    return n
+}
+
+/// The offset where line `line` (from 0) of `text` starts; the end of the text past its last line.
+fn lineStart(text: *String, line: u64) -> usize {
+    local n: u64 = 0
+    if line == 0 { return 0 }
+    for i in 0..text.length() {
+        if text.at(i) == b'\n' {
+            n++
+            if n == line { return i + 1 }
+        }
+    }
+    return text.length()
+}
+
+/// The byte offset in its line, from 0, of the LSP `character` in line `line` (from 0) of `text`:
+/// itself with `utf8`, else a count of UTF-16 units.
+export fn byteColumn(text: *String, line: u64, character: u64, utf8: bool) -> u64 {
+    if utf8 { return character }
+    local start = lineStart(text, line)
+    local at = start
+    local n: u64 = 0
+    while at < text.length() && text.at(at) != b'\n' {
+        local c = text.at(at)
+        if c < 0x80 || c >= 0xc0 {
+            if n >= character { break }
+            n += c >= 0xf0 ? 2 : 1
+        }
+        at++
+    }
+    return (at - start) as u64
+}
+
+/// Turns the places the compiler prints into the positions the client reads. It needs the text the
+/// compiler read: what `add` gave for a path, else the file on disk.
+export class Columns {
+    utf8: bool
+    paths: Vec<String>
+    texts: Vec<String>
+
+    fn init(self, utf8: bool) { self.utf8 = utf8 }
+
+    /// The compiler read `source` for `path`, not the file on disk.
+    fn add(self, path: *String, source: *String) {
+        self.paths.push(path.clone())
+        self.texts.push(source.clone())
+    }
+
+    /// The LSP `character` of the 1-based `line`:`column` (bytes) of the file `path`.
+    fn character(self, path: *String, line: u64, column: u64) -> i64 {
+        if column <= 1 { return 0 }
+        if self.utf8 || line == 0 { return (column - 1) as i64 }
+        local slot = -1 as i64
+        for p, i in self.paths {
+            if p.equals(path) { slot = i as i64 }
+        }
+        if slot < 0 {
+            self.add(path, &fsReadAllString(path.cstr())) // empty when it cannot be read
+            slot = (self.texts.length() - 1) as i64
+        }
+        local text = self.texts.get(slot as usize)
+        local start = lineStart(text, line - 1)
+        local end = start + column as usize - 1
+        // The file changed since the compiler read it, or is gone.
+        if end > text.length() { return (column - 1) as i64 }
+        return units(text, start, end) as i64
+    }
+
+    /// `{"line":l,"character":c}` under `name`, from the 1-based numbers of the compiler (0 when
+    /// absent) in the file `path`.
+    fn write(self, w: *JsonWriter, name: str, path: *String, line: u64, column: u64) {
+        w.key(name)
+        w.beginObject()
+        w.key("line")
+        w.valueInt(line > 0 ? (line - 1) as i64 : 0)
+        w.key("character")
+        w.valueInt(self.character(path, line, column))
+        w.endObject()
+    }
+}

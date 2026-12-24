@@ -5,7 +5,8 @@ from "std" import String
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq, expectEqStr
 from "lsp/uri" import uriToPath, pathToUri
 from "lsp/diagnostics" import convert, array
-from "lsp/semantic" import rows, hover, locations, completions, byteColumn
+from "lsp/semantic" import rows, hover, locations, completions
+from "lsp/positions" import Columns, byteColumn
 from "lsp/server" import Server
 
 @entry fn main() -> i32 {
@@ -32,7 +33,7 @@ fn diagnostics(t: *T) {
     out.append("{\"code\":\"W0401\",\"severity\":\"warning\",\"suppressed\":true,\"message\":\"x\",\"labels\":[],\"notes\":[],\"detail\":\"\",\"reason\":\"\",\"fix\":\"\"}\n")
     out.append("{\"code\":\"E0001\",\"severity\":\"error\",\"suppressed\":false,\"message\":\"bad\",\"labels\":[{\"file\":\"/lib/o.xl\",\"line\":1,\"column\":1,\"endLine\":1,\"endColumn\":2,\"text\":\"\"}],\"notes\":[],\"detail\":\"\",\"reason\":\"\",\"fix\":\"\"}\n")
     out.append("1 error(s), 0 warning(s)\n")
-    local files = convert(&out, &String("/p"), &String("/p/m.xl"))
+    local files = convert(&out, &String("/p"), &String("/p/m.xl"), &Columns(true))
     expectEq(t, files.length() as i64, 2)
     expectEqStr(t, files.get(0).path.asStr(), "/p/m.xl")
     expectEqStr(t, array(&files.get(0).items).asStr(),
@@ -48,14 +49,14 @@ fn queryRows(t: *T) {
     expectEqStr(t, hover(&list).asStr(),
         "{\"contents\":{\"kind\":\"markdown\",\"value\":\"```xlang\\nfn add(a: i32)\\n```\\n\\nAdds.\\n\\n---\\n\\n```xlang\\nkeyword as\\n```\"}}")
     // A row without a place has no location.
-    expectEqStr(t, locations(&list, &String("/p")).asStr(),
+    expectEqStr(t, locations(&list, &String("/p"), &Columns(true)).asStr(),
         "[{\"uri\":\"file:///p/m.xl\",\"range\":{\"start\":{\"line\":2,\"character\":3},\"end\":{\"line\":2,\"character\":6}}}]")
     expectEqStr(t, completions(&list).asStr(),
         "[{\"label\":\"add\",\"kind\":3,\"sortText\":\"0add\",\"detail\":\"fn add(a: i32)\",\"documentation\":{\"kind\":\"markdown\",\"value\":\"Adds.\"}},{\"label\":\"as\",\"kind\":14,\"sortText\":\"1as\"}]")
     // An older compiler prints nothing.
     local none = rows(&String(""))
     expectEqStr(t, hover(&none).asStr(), "null")
-    expectEqStr(t, locations(&none, &String("/p")).asStr(), "[]")
+    expectEqStr(t, locations(&none, &String("/p"), &Columns(true)).asStr(), "[]")
     expectEqStr(t, completions(&none).asStr(), "[]")
 }
 
@@ -66,6 +67,16 @@ fn positions(t: *T) {
     expectEq(t, byteColumn(&text, 1, 6, true) as i64, 6)
     expectEq(t, byteColumn(&text, 1, 99, false) as i64, 7)
     expectEq(t, byteColumn(&text, 9, 1, false) as i64, 0)
+    // And back, from the 1-based byte columns of the compiler.
+    local path = String("/p/m.xl")
+    local utf16 = Columns(false)
+    utf16.add(&path, &text)
+    expectEq(t, utf16.character(&path, 2, 7), 3)
+    expectEq(t, utf16.character(&path, 2, 8), 4)
+    expectEq(t, utf16.character(&path, 2, 1), 0)
+    expectEq(t, Columns(true).character(&path, 2, 7), 6)
+    // A place the text does not have keeps its column.
+    expectEq(t, utf16.character(&path, 2, 99), 98)
 }
 
 fn lifecycle(t: *T) {

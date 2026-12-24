@@ -4,6 +4,7 @@
 //   - a library: `import "github.com/hasirciogluhq/xl-lsp"` reads this file;
 //   - a binary: `src/main.xl`, the only `@entry`, starts the server on stdio.
 export * from "uri"
+export * from "positions"
 export * from "diagnostics"
 export * from "semantic"
 export * from "toolchain"

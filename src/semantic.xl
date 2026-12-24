@@ -6,7 +6,8 @@
 // https://github.com/hasirciogluhq/xlc/blob/main/docs/query.md
 from "std" import String, Vec, JsonWriter, format, join
 from "github.com/hasirciogluhq/xl-jsonrpc" import Message
-from "diagnostics" import position, number, absolute
+from "diagnostics" import number, absolute
+from "positions" import Columns
 from "uri" import pathToUri
 
 /// The rows of a query answer.
@@ -33,19 +34,20 @@ export fn hover(list: *Vec<Message>) -> String {
 }
 
 /// The `Location[]` of the rows that have a place. A relative path is taken from `dir`.
-export fn locations(list: *Vec<Message>, dir: *String) -> String {
+export fn locations(list: *Vec<Message>, dir: *String, columns: *Columns) -> String {
     local w = JsonWriter()
     w.beginArray()
     for row in list {
         local file = row.string("/file")
         if file.length() == 0 { continue }
+        local path = absolute(&file, dir)
         w.beginObject()
         w.key("uri")
-        w.valueString(pathToUri(&absolute(&file, dir)).asStr())
+        w.valueString(pathToUri(&path).asStr())
         w.key("range")
         w.beginObject()
-        position(&w, "start", number(row, "/line"), number(row, "/column"))
-        position(&w, "end", number(row, "/endLine"), number(row, "/endColumn"))
+        columns.write(&w, "start", &path, number(row, "/line"), number(row, "/column"))
+        columns.write(&w, "end", &path, number(row, "/endLine"), number(row, "/endColumn"))
         w.endObject()
         w.endObject()
     }
@@ -118,25 +120,4 @@ fn itemKind(kind: str) -> i64 {
         if *k == kind { return i as i64 }
     }
     return kind == "macro" ? 3 : 7
-}
-
-/// The byte offset in its line, from 0, of the LSP `character` in line `line` (from 0) of `text`:
-/// itself with `utf8`, else a count of UTF-16 units.
-export fn byteColumn(text: *String, line: u64, character: u64, utf8: bool) -> u64 {
-    if utf8 { return character }
-    local at: usize = 0
-    local n: u64 = 0
-    while n < line && at < text.length() {
-        if text.at(at) == b'\n' { n++ }
-        at++
-    }
-    local start = at
-    local units: u64 = 0
-    while units < character && at < text.length() && text.at(at) != b'\n' {
-        // A lead byte tells the length; four bytes are a surrogate pair.
-        local lead = text.at(at)
-        units += lead >= 0xf0 ? 2 : 1
-        at += lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
-    }
-    return (at - start) as u64
 }

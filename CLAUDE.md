@@ -8,7 +8,7 @@
 ## Layout
 - `xlang.toml`: `[package] name = "github.com/hasirciogluhq/xl-lsp"`, `root = "src"`.
 - JSON-RPC (framing, messages) comes from the package `github.com/hasirciogluhq/xl-jsonrpc` (`xlang.toml`, exact tag). A reusable library std lacks goes into its own `xl-<name>` repo the same way.
-- `src/server.xl` the requests, `src/toolchain.xl` the xl/xlc subprocesses, `src/diagnostics.xl` and `src/semantic.xl` the conversions, `src/uri.xl` URIs. The README layout table lists them; keep it in step.
+- `src/server.xl` the requests, `src/toolchain.xl` the xl/xlc subprocesses, `src/diagnostics.xl` and `src/semantic.xl` the conversions, `src/positions.xl` the byte and UTF-16 columns, `src/uri.xl` URIs. The README layout table lists them; keep it in step.
 - `test/unit/*.test.xl` end in `suiteRun` (`std/testing`) and reach no OS call (the `Server` has a `capture` mode for this); `test/e2e/*.xl` run the real compiler. Both have a `run.sh`.
 
 ## Releases

@@ -19,7 +19,7 @@ it and never reimplements the type system.
 | Completion | Members after `.`, names in scope, types, fields of a struct literal, enum members, names of an import; also in unfinished code (`xlc --query complete`). |
 | Formatting | `xl fmt --stdin` over the open text, in the file's directory (so `[fmt]` of `xlang.toml` applies). |
 | Text sync | Full document sync (`openClose`, `change: 1`, `save`). |
-| Position encoding | `utf-8` when the client offers it (LSP 3.17 `general.positionEncodings`), else UTF-16. With UTF-16 the columns the server sends are exact for ASCII lines only. |
+| Position encoding | `utf-8` when the client offers it (LSP 3.17 `general.positionEncodings`), else UTF-16 (VS Code). The compiler counts bytes; the server converts both ways. |
 
 Hover, definition and completion read the **open text** of the file they are
 asked about and the other files from disk. They need an `xlc` with `--query`
@@ -66,6 +66,7 @@ vim.lsp.enable('xl_lsp')
 | `src/toolchain.xl` | `xl env --json`, `xlc --check`, `xlc --query`, `xl fmt --stdin` |
 | `src/diagnostics.xl` | xlc JSON diagnostics to LSP diagnostics |
 | `src/semantic.xl` | `xlc --query` rows to hovers, locations and completion items |
+| `src/positions.xl` | Byte columns to UTF-16 columns and back |
 | `src/uri.xl` | `file:` URIs to paths and back |
 | `test/unit/` | Unit suites (`*.test.xl`, `std/testing`, run with `run.sh`) |
 | `test/e2e/` | End-to-end programs (`*.xl`, run with `run.sh`) |

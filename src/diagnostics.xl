@@ -2,11 +2,12 @@
 //
 // xlc writes one JSON object per line on stderr: `code`, `severity` (error|warning), `suppressed`,
 // `message`, `labels[]` (`file`, 1-based `line`/`column`, exclusive `endLine`/`endColumn`, `text`),
-// `notes[]`, `detail`, `reason`, `fix`. LSP positions are 0-based; the column is a byte offset,
-// which is what the server announces with `positionEncoding: utf-8`.
+// `notes[]`, `detail`, `reason`, `fix`. LSP positions are 0-based; the column counts bytes,
+// which positions.xl turns into what the client counts.
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#diagnostic
 from "std" import String, Vec, JsonWriter, toU64, join, format
 from "github.com/hasirciogluhq/xl-jsonrpc" import Message
+from "positions" import Columns
 
 /// The diagnostics of one file, each a JSON object.
 export class FileDiagnostics {
@@ -17,7 +18,7 @@ export class FileDiagnostics {
 /// The LSP diagnostics in the compiler output `out`, grouped by file. A relative label path is
 /// taken from `dir` (the directory the compiler ran in); a diagnostic without a label goes to
 /// `root` at its first line.
-export fn convert(out: *String, dir: *String, root: *String) -> Vec<FileDiagnostics> {
+export fn convert(out: *String, dir: *String, root: *String, columns: *Columns) -> Vec<FileDiagnostics> {
     local files = Vec<FileDiagnostics>()
     for line in out.lines() {
         if !line.startsWith("{") { continue }
@@ -25,7 +26,7 @@ export fn convert(out: *String, dir: *String, root: *String) -> Vec<FileDiagnost
         if d.raw("/suppressed").equals("true") { continue }
         local file = d.string("/labels/0/file")
         local path = file.length() == 0 ? root.clone() : absolute(&file, dir)
-        local item = diagnostic(&d)
+        local item = diagnostic(&d, &path, columns)
         local slot = -1 as i64
         for f, i in files {
             if f.path.equals(&path) { slot = i as i64 }
@@ -49,8 +50,8 @@ export fn array(items: *Vec<String>) -> String {
     return out
 }
 
-/// One xlc diagnostic line as an LSP `Diagnostic`.
-fn diagnostic(d: *Message) -> String {
+/// One xlc diagnostic line, of the file `path`, as an LSP `Diagnostic`.
+fn diagnostic(d: *Message, path: *String, columns: *Columns) -> String {
     local message = d.string("/message")
     local label = d.string("/labels/0/text")
     if label.length() != 0 { message.append(format("\n{}", &label)) }
@@ -61,8 +62,8 @@ fn diagnostic(d: *Message) -> String {
     w.beginObject()
     w.key("range")
     w.beginObject()
-    position(&w, "start", number(d, "/labels/0/line"), number(d, "/labels/0/column"))
-    position(&w, "end", number(d, "/labels/0/endLine"), number(d, "/labels/0/endColumn"))
+    columns.write(&w, "start", path, number(d, "/labels/0/line"), number(d, "/labels/0/column"))
+    columns.write(&w, "end", path, number(d, "/labels/0/endLine"), number(d, "/labels/0/endColumn"))
     w.endObject()
     w.key("severity")
     w.valueInt(d.string("/severity").equals("error") ? 1 : 2)
@@ -74,17 +75,6 @@ fn diagnostic(d: *Message) -> String {
     w.valueString(message.asStr())
     w.endObject()
     return w.out.clone()
-}
-
-/// `{"line":l,"character":c}` under `name`, from 1-based compiler numbers (0 when absent).
-export fn position(w: *JsonWriter, name: str, line: u64, column: u64) {
-    w.key(name)
-    w.beginObject()
-    w.key("line")
-    w.valueInt(line > 0 ? (line - 1) as i64 : 0)
-    w.key("character")
-    w.valueInt(column > 0 ? (column - 1) as i64 : 0)
-    w.endObject()
 }
 
 /// The number at `ptr`, 0 when there is none.
