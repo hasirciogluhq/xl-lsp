@@ -23,8 +23,9 @@ jobs:
             host: linux_amd64
           - os: ubuntu-24.04-arm
             host: linux_arm64
-          - os: macos-14
-            host: darwin_arm64
+          # macos-off: the macOS runners are too short for now; take the comment signs away to turn it on again.
+          # - os: macos-14
+          #   host: darwin_arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
