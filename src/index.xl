@@ -5,5 +5,6 @@
 //   - a binary: `src/main.xl`, the only `@entry`, starts the server on stdio.
 export * from "uri"
 export * from "diagnostics"
+export * from "semantic"
 export * from "toolchain"
 export * from "server"

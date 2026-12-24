@@ -64,6 +64,30 @@ export fn check(c: *Checker, path: *String) -> String {
     return cmd.errText.clone()
 }
 
+/// Runs `xlc <path> <args> --query <kind> --at LINE:COLUMN` in the file's directory, with `source` as
+/// the text of the file, and returns its stdout (one JSON object per line, semantic.xl). `kind` is
+/// `symbol` or `complete`; `line` and `column` start at 1, the column counts bytes. Empty when the
+/// compiler fails: one older than the option refuses it.
+export fn query(c: *Checker, path: *String, source: *String, kind: str, line: u64, column: u64) -> String {
+    local cmd = Command(c.xlc.clone())
+    cmd.arg(path.clone())
+    for a in c.args { cmd.arg(a.clone()) }
+    cmd.arg(String("--overlay"))
+    cmd.arg(format("{}=-", path))
+    cmd.arg(String("--query"))
+    cmd.arg(String(kind))
+    cmd.arg(String("--at"))
+    cmd.arg(format("{}:{}", line, column))
+    cmd.cwd(dirOf(path))
+    cmd.stdin(Stdio.Piped)
+    cmd.stdout(Stdio.Piped)
+    cmd.stderr(Stdio.Null)
+    if cmd.start().isSome() { return String() }
+    cmd.inPipe.write(source)
+    local status = cmd.collect()
+    return status.success ? cmd.outText.clone() : String()
+}
+
 /// `text` formatted by `xl fmt --stdin` in the file's directory (so its xlang.toml `[fmt]` applies);
 /// None when the formatter fails (a syntax error, no `xl`).
 export fn formatText(path: *String, source: *String) -> Option<String> {
