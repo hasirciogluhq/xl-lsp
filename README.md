@@ -112,8 +112,8 @@ The e2e test runs the real compiler.
 Releases are made by [release-please](https://github.com/googleapis/release-please)
 from Conventional Commits on `main` (`feat: ...`, `fix: ...`). It keeps a
 release pull request open; merging it tags the release, and CI attaches the
-archives of every target and `checksums.txt`. CI uses the toolchain pinned in
-`toolchain.env`.
+archives of every target and `checksums.txt`. The release is a draft until they
+are in place. CI uses the toolchain pinned in `toolchain.env`.
 
 ## Repositories
 
