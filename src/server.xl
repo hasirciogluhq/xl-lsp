@@ -21,7 +21,7 @@ from "semantic" import rows, hover, locations, completions
 from "positions" import Columns, byteColumn, units
 
 /// The server's version, sent in `serverInfo`.
-export const VERSION: str = "0.3.0" // x-release-please-version
+export const VERSION: str = "0.4.0" // x-release-please-version
 
 /// How long, in milliseconds, the client is quiet before a changed document is checked.
 const PAUSE: i32 = 200
