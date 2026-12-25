@@ -20,7 +20,8 @@ fi
 fetch() {  # repo tag pattern dest
   mkdir -p "$4"
   gh release download "$2" -R "hasirciogluhq/$1" -p "$3" -O "$4/archive" --clobber
-  if [[ $3 == *.zip ]]; then unzip -q "$4/archive" -d "$4"; else tar xzf - -C "$4" <"$4/archive"; fi
+  # Git Bash has no unzip; the tar of Windows itself (bsdtar) reads zip files.
+  if [[ $3 == *.zip ]]; then "$SYSTEMROOT/System32/tar.exe" -xf "$4/archive" -C "$4"; else tar xzf - -C "$4" <"$4/archive"; fi
   rm "$4/archive"
 }
 fetch xlc "$XLC_TAG" "xlc_*_${host}.$ext" "$dir/xlc"
