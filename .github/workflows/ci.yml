@@ -1,6 +1,6 @@
 name: ci
 
-# Builds xl-lsp and runs its unit and e2e tests on Linux and macOS with the released toolchain
+# Builds xl-lsp and runs its unit and e2e tests on Linux, macOS and Windows with the released toolchain
 # pinned in toolchain.env, then cross-builds every release target from Linux (xlc links every
 # executable itself).
 
@@ -26,11 +26,16 @@ jobs:
           # macos-off: the macOS runners are too short for now; take the comment signs away to turn it on again.
           # - os: macos-14
           #   host: darwin_arm64
+          - os: windows-2025
+            host: windows_amd64
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/toolchain.sh ${{ matrix.host }} "$RUNNER_TEMP/tc"

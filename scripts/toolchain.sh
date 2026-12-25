@@ -1,7 +1,8 @@
 #!/bin/bash
 # Fetches the toolchain pinned in toolchain.env from the GitHub releases: xlc, xl and the stdlib,
 # then installs the packages of xlang.lock with that `xl`.
-#   scripts/toolchain.sh <host> <dir>        host: linux_amd64, linux_arm64, darwin_amd64, darwin_arm64
+#   scripts/toolchain.sh <host> <dir>        host: linux_amd64, linux_arm64, darwin_amd64, darwin_arm64,
+#                                            windows_amd64 (Git Bash)
 # Needs `gh` (GH_TOKEN). Under GitHub Actions it also exports XLC, XL, XLANG_STD and PATH for the
 # next steps; elsewhere it prints them.
 set -euo pipefail
@@ -10,19 +11,24 @@ dir=$(mkdir -p "$2" && cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=/dev/null
 source "$root/toolchain.env"
+ext=tar.gz exe=
+if [[ $host == windows_* ]]; then
+  ext=zip exe=.exe
+  dir=$(cygpath -m "$dir")   # D:/...: the programs do not know the /d/... paths of Git Bash
+fi
 
 fetch() {  # repo tag pattern dest
   mkdir -p "$4"
-  gh release download "$2" -R "hasirciogluhq/$1" -p "$3" -O "$4/archive.tar.gz" --clobber
-  tar xzf "$4/archive.tar.gz" -C "$4"
-  rm "$4/archive.tar.gz"
+  gh release download "$2" -R "hasirciogluhq/$1" -p "$3" -O "$4/archive" --clobber
+  if [[ $3 == *.zip ]]; then unzip -q "$4/archive" -d "$4"; else tar xzf - -C "$4" <"$4/archive"; fi
+  rm "$4/archive"
 }
-fetch xlc "$XLC_TAG" "xlc_*_${host}.tar.gz" "$dir/xlc"
-fetch xlang "$XL_TAG" "xl_*_${host}.tar.gz" "$dir/xl"
+fetch xlc "$XLC_TAG" "xlc_*_${host}.$ext" "$dir/xlc"
+fetch xlang "$XL_TAG" "xl_*_${host}.$ext" "$dir/xl"
 fetch xl-std "$STD_TAG" "xl-std_*.tar.gz" "$dir/std"
 
-xlc=$(find "$dir/xlc" -type f -name xlc | head -1)
-xl=$(find "$dir/xl" -type f -name xl | head -1)
+xlc=$(find "$dir/xlc" -type f -name "xlc$exe" | head -1)
+xl=$(find "$dir/xl" -type f -name "xl$exe" | head -1)
 std=$(dirname "$(find "$dir/std" -maxdepth 2 -name index.xl | head -1)")
 # The packages of xlang.lock into .xlang/cache (scripts/flags.sh reads them through `xl env`).
 (cd "$root" && XLC=$xlc XLANG_STD=$std "$xl" pkg install)
