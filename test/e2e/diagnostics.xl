@@ -1,5 +1,5 @@
 // diagnostics: the server checks a real file with the real compiler and publishes what it reports,
-// then clears it once the file is fixed and saved, and formats the open text with `xl fmt`.
+// follows the changes of the open text without a save, and formats that text with `xl fmt`.
 //
 // The compiler comes from `xl env --json` (or `$XLC` with `$XLANG_STD`), as in the editor. The
 // formatter needs `xl` (`$XL`, else on PATH); without one, that step is skipped.
@@ -10,6 +10,11 @@ from "std/os/process" import id
 from "lsp/server" import Server
 from "lsp/uri" import pathToUri
 from "github.com/hasirciogluhq/xl-jsonrpc" import quote
+
+fn change(server: *Server, uri: *String, text: str) {
+    server.handle(&format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"contentChanges\":[{{\"text\":{}}}]}}}}",
+        &quote(uri.asStr()), &quote(text)))
+}
 
 @entry fn main() -> i32 {
     local dir = format("/tmp/xl-lsp-e2e-{}", id() as i64)
@@ -26,17 +31,32 @@ from "github.com/hasirciogluhq/xl-jsonrpc" import quote
     local open = format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"xlang\",\"version\":1,\"text\":{}}}}}}}",
         &quote(uri.asStr()), &quote(bad.asStr()))
     server.handle(&open)
+    server.work(nil)
     local published = server.out.last()
     if !published.contains("publishDiagnostics") || !published.contains("\"code\":\"E0706\"") || !published.contains("\"line\":1,\"character\":26") {
         println("expected E0706 at line 1, UTF-16 character 26, got: {}", published)
         return 1
     }
 
-    fsWrite(path.cstr(), "@entry fn main() -> i32 {\n    return 0\n}\n")
+    // Typing: only the editor has the new text. A change while a check runs replaces that check, so
+    // one result is published, the one of the last text.
+    local before = server.out.length()
+    change(&server, &uri, "@entry fn main() -> i32 {\n\n    return z\n}\n")
+    server.start(server.docs.get(0))
+    change(&server, &uri, "@entry fn main() -> i32 {\n    return 0\n}\n")
+    server.work(nil)
+    if server.out.length() != before + 1 || !server.out.last().contains("\"diagnostics\":[]") {
+        println("expected one publish that clears the diagnostics, got {}: {}", (server.out.length() - before) as i64, server.out.last())
+        return 1
+    }
+
+    // Saving checks at once.
+    change(&server, &uri, bad.asStr())
     local save = format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}", &quote(uri.asStr()))
     server.handle(&save)
-    if !server.out.last().contains("\"diagnostics\":[]") {
-        println("expected the diagnostics cleared, got: {}", server.out.last())
+    server.work(nil)
+    if !server.out.last().contains("\"code\":\"E0706\"") {
+        println("expected E0706 after the save, got: {}", server.out.last())
         return 1
     }
 

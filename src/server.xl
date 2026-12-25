@@ -2,17 +2,20 @@
 //
 //   initialize / initialized / shutdown / exit   the lifecycle
 //   textDocument/didOpen, didChange, didClose    the open documents (full text sync)
-//   textDocument/didOpen, didSave                diagnostics from `xlc --check` (the file on disk)
+//   textDocument/didOpen, didChange, didSave     diagnostics from `xlc --check` over the open text
 //   textDocument/formatting                      `xl fmt --stdin` over the open text
 //   textDocument/hover, definition, completion   `xlc --query` over the open text
+// A check runs beside the messages (`work`): it starts once the client is quiet, and a change of its
+// document stops it, so typing never waits for the compiler. One check runs at a time.
 // Columns are UTF-16 units, or bytes when the client offers `utf-8` (LSP 3.17): the server then
 // announces `positionEncoding: utf-8` (positions.xl).
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
 from "std" import String, Vec, Stream, stdin, print, format
 from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, frame, Message, Kind, quote, response, errorResponse,
     notification, METHOD_NOT_FOUND, INVALID_REQUEST
+from "std/os/process" import Command
 from "uri" import uriToPath, pathToUri
-from "toolchain" import Checker, checker, check, query, formatText, dirOf
+from "toolchain" import Checker, checker, startCheck, waitInput, Ready, query, formatText, dirOf
 from "diagnostics" import convert, array, number
 from "semantic" import rows, hover, locations, completions
 from "positions" import Columns, byteColumn, units
@@ -20,12 +23,23 @@ from "positions" import Columns, byteColumn, units
 /// The server's version, sent in `serverInfo`.
 export const VERSION: str = "0.3.0" // x-release-please-version
 
+/// How long, in milliseconds, the client is quiet before a changed document is checked.
+const PAUSE: i32 = 200
+
+/// When a document is to be checked.
+export enum Due: i32 {
+    No,
+    Pause, ///< it changed: once the client is quiet
+    Now    ///< it was opened or saved: at once, with the toolchain looked up again
+}
+
 /// One open document and the other files its last check published diagnostics for.
 class Document {
     uri: String
     text: String
     related: Vec<String>
-    checker: Checker ///< the compiler of the last check; the queries between two checks use it
+    checker: Checker ///< the compiler of the last open or save
+    due: Due
 }
 
 export class Server {
@@ -34,6 +48,10 @@ export class Server {
     shuttingDown: bool
     out: Vec<String> ///< every message written, when `capture` is set (tests)
     capture: bool
+    running: *Command ///< the check that runs, nil for none
+    checked: String   ///< the URI of the document it checks
+
+    fn drop(self) { self.cancel() }
 
     /// Handles one message; returns the process exit code after `exit`, else -1.
     fn handle(self, body: *String) -> i32 {
@@ -55,16 +73,18 @@ export class Server {
             return self.shuttingDown ? 0 : 1
         } else if method.equals("textDocument/didOpen") {
             self.update(&uri, msg.string("/params/textDocument/text"))
-            self.diagnose(&uri)
+            self.schedule(&uri, Due.Now)
         } else if method.equals("textDocument/didChange") {
             self.update(&uri, msg.string("/params/contentChanges/0/text"))
+            self.schedule(&uri, Due.Pause)
         } else if method.equals("textDocument/didSave") {
-            self.diagnose(&uri)
+            self.schedule(&uri, Due.Now)
         } else if method.equals("textDocument/didClose") {
             local i = self.find(&uri)
             if i >= 0 {
+                if self.checked.equals(&uri) { self.cancel() }
                 local doc = self.docs.remove(i as usize)
-                for path in doc.related { self.publish(&pathToUri(path), &String("[]")) }
+                for path in doc.related { self.publishRelated(path, &String("[]")) }
                 self.publish(&uri, &String("[]"))
             }
         } else if method.equals("textDocument/formatting") {
@@ -106,34 +126,129 @@ export class Server {
         return -1
     }
 
-    /// Checks the file of `uri` on disk and publishes what the compiler reports: for the file itself
-    /// (an empty list clears it) and for each other file it names. Files the previous check named
-    /// and this one does not are cleared.
-    fn diagnose(self, uri: *String) {
-        local path = uriToPath(uri)
+    /// Marks the document `uri` to be checked, and stops the check of its older text.
+    fn schedule(self, uri: *String, due: Due) {
         local i = self.find(uri)
-        if path.length() == 0 || i < 0 { return }
-        local c = checker(&path)
-        if c.problem.length() != 0 { self.log(c.problem.asStr()) }
-        local output = check(&c, &path)
-        local files = convert(&output, &dirOf(&path), &path, &Columns(self.utf8))
+        if i < 0 || uriToPath(uri).length() == 0 { return }
+        local doc = self.docs.get(i as usize)
+        // The file on disk does not change while typing.
+        if due == Due.Pause && doc.checker.fromDisk { return }
+        if self.checked.equals(uri) { self.cancel() }
+        if doc.due != Due.Now { doc.due = due }
+    }
+
+    /// The index of the document to check next (an opened or saved one first), -1 for none.
+    fn next(self) -> i64 {
+        local found = -1 as i64
+        for d, i in self.docs {
+            if d.due == Due.Now { return i as i64 }
+            if d.due == Due.Pause && found < 0 { found = i as i64 }
+        }
+        return found
+    }
+
+    /// Runs the checks that are due. Returns when none is left, or as soon as a message waits on
+    /// `input`; the check that runs then goes on. With nil it runs all of them to their end.
+    fn work(self, input: *Stream) {
+        while true {
+            if self.running != nil {
+                if waitInput(input, self.running, -1) == Ready.Input { return }
+                if self.running.errPipe.readSome(&self.running.errText) <= 0 { self.finish() }
+                continue
+            }
+            local i = self.next()
+            if i < 0 { return }
+            local pause = self.docs.get(i as usize).due == Due.Pause ? PAUSE : 0
+            if input != nil && waitInput(input, nil, pause) == Ready.Input { return }
+            self.start(self.docs.get(i as usize))
+        }
+    }
+
+    /// Starts the check of `doc`.
+    fn start(self, doc: *Document) {
+        local path = uriToPath(&doc.uri)
+        if doc.due == Due.Now || doc.checker.xlc.length() == 0 {
+            doc.checker = checker(&path)
+            if doc.checker.problem.length() != 0 { self.log(doc.checker.problem.asStr()) }
+        }
+        doc.due = Due.No
+        local source = &doc.text
+        if doc.checker.fromDisk { source = nil }
+        self.running = startCheck(&doc.checker, &path, source)
+        if self.running == nil {
+            self.log(format("cannot run the compiler `{}`", &doc.checker.xlc).asStr())
+            return
+        }
+        self.checked = doc.uri.clone()
+    }
+
+    /// Stops the check that runs; its document stays as it was published last.
+    fn cancel(self) {
+        if self.running == nil { return }
+        self.running.kill()
+        self.running.wait()
+        delete self.running
+        self.running = nil
+        self.checked = String()
+    }
+
+    /// Takes the result of the check that ended.
+    fn finish(self) {
+        local status = self.running.wait()
+        local output = self.running.errText.clone()
+        delete self.running
+        self.running = nil
+        local uri = self.checked.clone()
+        self.checked = String()
+        local i = self.find(&uri)
+        if i < 0 { return }
+        local doc = self.docs.get(i as usize)
+        if status.success || output.contains("{\"code\":") {
+            self.diagnose(doc, &output)
+        } else if !doc.checker.fromDisk && output.contains("--overlay") {
+            // An older compiler refuses the option.
+            doc.checker.fromDisk = true
+            self.running = startCheck(&doc.checker, &uriToPath(&uri), nil)
+            if self.running != nil { self.checked = uri.clone() }
+        } else {
+            // It failed without a diagnostic: what was published last stays.
+            self.log(format("the check of {} failed: {}", &uri, &output).asStr())
+        }
+    }
+
+    /// Publishes what the compiler reported for `doc`: for the file itself (an empty list clears it)
+    /// and for each other file it names. Files the previous check named and this one does not are
+    /// cleared.
+    fn diagnose(self, doc: *Document, output: *String) {
+        local path = uriToPath(&doc.uri)
+        local columns = Columns(self.utf8)
+        if !doc.checker.fromDisk { columns.add(&path, &doc.text) }
+        local files = convert(output, &dirOf(&path), &path, &columns)
         local own = String("[]")
         local related = Vec<String>()
         for f in files {
             if f.path.equals(&path) {
                 own = array(&f.items)
             } else {
-                self.publish(&pathToUri(&f.path), &array(&f.items))
+                self.publishRelated(&f.path, &array(&f.items))
                 related.push(f.path.clone())
             }
         }
-        self.publish(uri, &own)
-        local doc = self.docs.get(i as usize)
-        doc.checker = c
+        self.publish(&doc.uri, &own)
         for old in doc.related {
-            if !related.contains(old) { self.publish(&pathToUri(old), &String("[]")) }
+            if !related.contains(old) { self.publishRelated(old, &String("[]")) }
         }
         doc.related = related
+    }
+
+    /// Publishes for a file another document's check named. One that is open is left alone: its own
+    /// check reads its open text, this one read the disk.
+    fn publishRelated(self, path: *String, diagnostics: *String) {
+        local uri = pathToUri(path)
+        for d in self.docs {
+            if uriToPath(&d.uri).equals(path) { return }
+        }
+        self.publish(&uri, diagnostics)
     }
 
     /// What the compiler answers to the query `kind` at the position of `msg` in the open text of
@@ -206,6 +321,8 @@ export fn serve() -> i32 {
     local server = Server()
     local input = stdin()
     while true {
+        // Bytes read ahead belong to the next message; the descriptor does not show them.
+        if input.pending.length() == 0 { server.work(input) }
         local msg = readMessage(input)
         if msg.isNone() { break }
         local body = msg.unwrap()
