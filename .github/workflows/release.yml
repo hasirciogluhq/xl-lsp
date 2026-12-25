@@ -26,6 +26,4 @@ jobs:
     uses: hasirciogluhq/xlang/.github/workflows/xl-release.yml@ci-v0
     with:
       entry: src/main.xl
-      # The macOS archives are built on Linux too, so they stay while the macOS runners are off.
-      targets: linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64
       tag: ${{ inputs.tag }}
