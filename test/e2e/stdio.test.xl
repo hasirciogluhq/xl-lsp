@@ -7,8 +7,8 @@ from "std/io/fs" import fsWrite
 from "std/io/files" import makeDirAll, removeAll
 from "std/os/args" import fromArgv
 from "std/os/process" import Command, Stdio, executable, id
-from "lsp/server" import serve
-from "lsp/uri" import pathToUri
+from "github.com/hasirciogluhq/xl-lsp/server" import serve
+from "github.com/hasirciogluhq/xl-lsp/uri" import pathToUri
 from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, writeMessage, quote
 
 /// Reads messages until one contains `part`; an empty text at the end of the stream.

@@ -9,11 +9,11 @@
 - `xlang.toml`: `[package] name = "github.com/hasirciogluhq/xl-lsp"`, `root = "src"`.
 - JSON-RPC (framing, messages) comes from the package `github.com/hasirciogluhq/xl-jsonrpc` (`xlang.toml`, exact tag). A reusable library std lacks goes into its own `xl-<name>` repo the same way.
 - `src/server.xl` the requests, `src/toolchain.xl` the xl/xlc subprocesses, `src/diagnostics.xl` and `src/semantic.xl` the conversions, `src/positions.xl` the byte and UTF-16 columns, `src/uri.xl` URIs. The README layout table lists them; keep it in step.
-- `test/unit/*.test.xl` end in `suiteRun` (`std/testing`) and reach no OS call (the `Server` has a `capture` mode for this); `test/e2e/*.xl` run the real compiler. Both have a `run.sh`.
+- `test/unit/*.test.xl` end in `suiteRun` (`std/testing`) and reach no OS call (the `Server` has a `capture` mode for this); `test/e2e/*.test.xl` run the real compiler. Tests import this package by its full name.
 
 ## Releases
 - release-please on `main` (`release-please-config.json`, `.release-please-manifest.json`); commits are Conventional Commits. `VERSION` in `src/server.xl`, the manifest and `CHANGELOG.md` are set by release-please only.
-- CI and releases use the toolchain pinned in `toolchain.env` (`scripts/toolchain.sh`); `scripts/dist.sh` cross-builds every target from Linux.
+- CI and releases call the shared workflows of xlang (`xl-ci.yml`, `xl-release.yml` at `ci-v0`) with the newest released toolchain. `xl-vscode` downloads the archives by name (`xl-lsp_<version>_<os>_<arch>`) and `checksums.txt`: keep both.
 
 ## The compiler contract
 - The compiler is **`xlc`**, one command: `xlc [options] main.xl [objects...] [-o out] [--emit=...]`. Type-check is `--check`; diagnostics for editors are `--diag-format json --context 0` (one JSON object per line on stderr).
@@ -25,8 +25,8 @@
 - Documentation of the language lives in `xlang-docs/`; this server is documented only in this repo's `README.md`, which must match the tree.
 
 ## Tooling
-- Build: `xl pkg install`, then `xl build src/main.xl -o xl-lsp` (or `xlc src/main.xl $(scripts/flags.sh) -o xl-lsp`).
-- Test: `test/unit/run.sh [xlc]` and `test/e2e/run.sh [xlc]`; both take their flags from `scripts/flags.sh` (`xl env --json`).
+- Build: `xl pkg install`, then `xl build src/main.xl -o xl-lsp`.
+- Test: `xl test`, or `xl test test/unit`.
 - `/xl-lsp`, `*.o`, `.xlang/` and `xlang.local.toml` are not committed.
 
 ## Rules

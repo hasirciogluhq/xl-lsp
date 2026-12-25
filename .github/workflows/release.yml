@@ -1,0 +1,31 @@
+name: release
+
+# release-please keeps one release pull request open on main. Merging it tags the commit and creates the release as a draft; the
+# shared workflow then tests the tag, builds the archives of every target, uploads them with checksums.txt and publishes the release
+# (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/). Editors download the newest release, so one without its archives must
+# never be public. The repository setting "Allow GitHub Actions to create and approve pull requests" (Settings, Actions, General)
+# must be on.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Build and upload the archives of an existing release tag again (e.g. v0.4.0)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  release:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-release.yml@ci-v0
+    with:
+      entry: src/main.xl
+      # The macOS archives are built on Linux too, so they stay while the macOS runners are off.
+      targets: linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64
+      tag: ${{ inputs.tag }}

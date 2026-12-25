@@ -7,8 +7,8 @@ from "std" import String, println, format
 from "std/io/fs" import fsWrite, fsRemove
 from "std/io/files" import makeDirAll, removeAll
 from "std/os/process" import id
-from "lsp/server" import Server
-from "lsp/uri" import pathToUri
+from "github.com/hasirciogluhq/xl-lsp/server" import Server
+from "github.com/hasirciogluhq/xl-lsp/uri" import pathToUri
 from "github.com/hasirciogluhq/xl-jsonrpc" import quote
 
 fn change(server: *Server, uri: *String, text: str) {

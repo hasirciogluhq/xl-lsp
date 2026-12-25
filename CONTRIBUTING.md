@@ -16,8 +16,7 @@ This repository is `xl-lsp`, the Language Server Protocol implementation for
   xl build src/main.xl -o xl-lsp
   ```
 
-- Run the tests: `test/unit/run.sh` and `test/e2e/run.sh` (they read the flags from
-  `scripts/flags.sh`, which needs `jq`).
+- Run the tests: `xl test`.
 
 ## Rules
 

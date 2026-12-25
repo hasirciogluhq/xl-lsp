@@ -71,11 +71,8 @@ vim.lsp.enable('xl_lsp')
 | `src/semantic.xl` | `xlc --query` rows to hovers, locations and completion items |
 | `src/positions.xl` | Byte columns to UTF-16 columns and back |
 | `src/uri.xl` | `file:` URIs to paths and back |
-| `test/unit/` | Unit suites (`*.test.xl`, `std/testing`, run with `run.sh`) |
-| `test/e2e/` | End-to-end programs (`*.xl`, run with `run.sh`) |
-| `scripts/toolchain.sh` | Fetches the toolchain pinned in `toolchain.env` and installs the packages |
-| `scripts/flags.sh` | The compiler arguments of the package (`xl env --json`) |
-| `scripts/dist.sh` | Builds the release archives of every target |
+| `test/unit/` | Unit suites (`*.test.xl`, `std/testing`) |
+| `test/e2e/` | End-to-end programs (`*.test.xl`) that run the real compiler |
 
 ## Dependencies
 
@@ -90,22 +87,19 @@ xl pkg install
 xl build src/main.xl -o xl-lsp
 ```
 
-`xl` resolves the compiler, the standard library and the packages; the plain
-compiler line is `xlc src/main.xl $(scripts/flags.sh) -o xl-lsp`. xlc
-cross-builds every target from one host
+`xl` resolves the compiler, the standard library and the packages, and builds
+every target from one host
 (`--target x86_64-linux|aarch64-linux|x86_64-apple-darwin|aarch64-apple-darwin|x86_64-pc-windows-msvc`).
 
 ## Test
 
 ```bash
 xl pkg install
-test/unit/run.sh [path/to/xlc]
-test/e2e/run.sh  [path/to/xlc]
+xl test              # everything
+xl test test/unit    # the unit suites only
 ```
 
-Both scripts take the stdlib and the packages from `xl env --json`
-(`scripts/flags.sh`, needs `jq`), so `$XLANG_STD` and `xlang.local.toml` apply.
-The e2e test runs the real compiler.
+The end-to-end tests run the compiler and the `xl` on `PATH`.
 
 ## Releases
 
@@ -113,7 +107,9 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
 from Conventional Commits on `main` (`feat: ...`, `fix: ...`). It keeps a
 release pull request open; merging it tags the release, and CI attaches the
 archives of every target and `checksums.txt`. The release is a draft until they
-are in place. CI uses the toolchain pinned in `toolchain.env`.
+are in place. CI and releases use the
+[shared workflows of xlang](https://hasirciogluhq.github.io/xlang-docs/compiler/ci/)
+with the newest released toolchain.
 
 ## Repositories
 

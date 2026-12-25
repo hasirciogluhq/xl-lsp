@@ -7,9 +7,9 @@ from "std" import String, println, format
 from "std/io/fs" import fsWrite
 from "std/io/files" import makeDirAll, removeAll
 from "std/os/process" import id, Command
-from "lsp/server" import Server
-from "lsp/toolchain" import checker
-from "lsp/uri" import pathToUri
+from "github.com/hasirciogluhq/xl-lsp/server" import Server
+from "github.com/hasirciogluhq/xl-lsp/toolchain" import checker
+from "github.com/hasirciogluhq/xl-lsp/uri" import pathToUri
 from "github.com/hasirciogluhq/xl-jsonrpc" import quote
 
 /// The reply to `method` at `line`:`character` (from 0).
