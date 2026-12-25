@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/hasirciogluhq/xl-lsp/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* hover, go to definition and completion ([89823d7](https://github.com/hasirciogluhq/xl-lsp/commit/89823d7e45e3c1d849c08b850973d28c8a50320b))
+
+
+### Bug Fixes
+
+* columns are UTF-16 units unless the client offers utf-8 ([861974c](https://github.com/hasirciogluhq/xl-lsp/commit/861974cf77ff6fcdffd3c9711809ce14568ca395))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-lsp/compare/v0.1.0...v0.2.0) (2026-12-21)
 
 
