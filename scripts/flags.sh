@@ -11,4 +11,4 @@ if [ -n "$problem" ]; then
   echo "scripts/flags.sh: $problem" >&2
   exit 1
 fi
-jq -r '.arguments[]' <<<"$env"
+jq -r '.arguments[]' <<<"$env" | tr -d '\r'   # jq writes CRLF on Windows

@@ -10,6 +10,8 @@ xlc=${1:-${XLC:-xlc}}
 filter=${2:-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# Git Bash: the compiler wants D:/... paths.
+if command -v cygpath >/dev/null; then here=$(cygpath -m "$here") root=$(cygpath -m "$root") work=$(cygpath -m "$work"); fi
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 # The stdlib and the packages (scripts/flags.sh: `xl env --json`, after `xl pkg install`).
 flags=()
@@ -19,10 +21,10 @@ while IFS= read -r a; do flags+=("$a"); done <<<"$list"
 # One suite: `ok`, `build` or `exit N` into $work/<name>.status, its compiler or program output into $work/<name>.out.
 one() {
   local name=$1
-  if ! "$xlc" "$here/$name.test.xl" ${flags[@]+"${flags[@]}"} -M "lsp=$root" -o "$work/$name" >"$work/$name.out" 2>&1; then
+  if ! "$xlc" "$here/$name.test.xl" ${flags[@]+"${flags[@]}"} -M "lsp=$root" -o "$work/$name.exe" >"$work/$name.out" 2>&1; then
     echo build >"$work/$name.status"; return
   fi
-  "$work/$name" >"$work/$name.out" 2>&1
+  "$work/$name.exe" >"$work/$name.out" 2>&1
   local code=$?
   if [ "$code" = 0 ]; then echo ok; else echo "exit $code"; fi >"$work/$name.status"
 }
