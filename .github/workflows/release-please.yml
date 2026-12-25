@@ -3,8 +3,9 @@ name: release-please
 # release-please (https://github.com/googleapis/release-please) keeps one release pull request open
 # on main. It reads the Conventional Commits pushed since the last release, picks the next version,
 # and sets VERSION in src/server.xl, .release-please-manifest.json and CHANGELOG.md. Merging that
-# pull request tags the merge commit and creates the GitHub release; the job below then builds the
-# archives of every target and uploads them with checksums.txt.
+# pull request tags the merge commit and creates the GitHub release as a draft; the job below then
+# builds the archives of every target, uploads them with checksums.txt and publishes the release.
+# Editors download the newest release, so one without its archives must never be public.
 #
 # The repository setting "Allow GitHub Actions to create and approve pull requests" (Settings,
 # Actions, General) must be on, or release-please cannot open its pull request.
@@ -31,7 +32,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag_name }}
     steps:
       - id: release
-        uses: googleapis/release-please-action@v4
+        uses: googleapis/release-please-action@v5.0.4
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
@@ -50,7 +51,7 @@ jobs:
         run: scripts/toolchain.sh linux_amd64 "$RUNNER_TEMP/tc"
       - name: Test
         run: test/unit/run.sh "$XLC" && test/e2e/run.sh "$XLC"
-      - name: Build and upload
+      - name: Build, upload and publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release-please.outputs.tag }}
@@ -58,3 +59,4 @@ jobs:
           set -euo pipefail
           scripts/dist.sh "$RUNNER_TEMP/dist" "${TAG#v}"
           gh release upload "$TAG" "$RUNNER_TEMP"/dist/* --clobber
+          gh release edit "$TAG" --draft=false
