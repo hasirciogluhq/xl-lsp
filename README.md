@@ -13,7 +13,7 @@ it and never reimplements the type system.
 
 | Feature | How |
 | --- | --- |
-| Diagnostics on open and save | `xlc <file> --check --diag-format json --context 0`, with the flags `xl env --json <file>` gives for that file (stdlib, packages, features). Errors in imported files are published for those files. The `detail`, `reason` and `fix` text of a diagnostic is part of its message. |
+| Diagnostics while typing | On open, change and save: `xlc <file> --check --diag-format json --context 0` over the open text (`--overlay`), with the flags `xl env --json <file>` gives for that file (stdlib, packages, features). Errors in imported files are published for those files. The `detail`, `reason` and `fix` text of a diagnostic is part of its message. |
 | Hover | The declaration, its type and its doc comment (`xlc --query symbol`). |
 | Go to definition | Names, members, methods, overloads, imports and modules, in the program, its packages and the stdlib (`xlc --query symbol`). |
 | Completion | Members after `.`, names in scope, types, fields of a struct literal, enum members, names of an import; also in unfinished code (`xlc --query complete`). |
@@ -21,13 +21,16 @@ it and never reimplements the type system.
 | Text sync | Full document sync (`openClose`, `change: 1`, `save`). |
 | Position encoding | `utf-8` when the client offers it (LSP 3.17 `general.positionEncodings`), else UTF-16 (VS Code). The compiler counts bytes; the server converts both ways. |
 
-Hover, definition and completion read the **open text** of the file they are
-asked about and the other files from disk. They need an `xlc` with `--query`
-([docs/query.md](https://github.com/hasirciogluhq/xlc/blob/main/docs/query.md));
-with an older one they answer nothing and the other features work.
+Every feature reads the **open text** of the file it is about and the other
+files from disk. Hover, definition and completion need an `xlc` with `--query`
+([docs/query.md](https://github.com/hasirciogluhq/xlc/blob/main/docs/query.md),
+v1.0.0-rc.19); with an older one they answer nothing, and diagnostics come from
+the file on disk when it is opened or saved.
 
-Diagnostics come from the file **on disk**: they refresh when the file is
-opened or saved, not while typing.
+A changed file is checked once the client is quiet for 200 ms. The check runs
+beside the requests, and the next change stops it, so typing does not wait for
+the compiler. An error in another file that is open is left to the check of
+that file; it is refreshed when that file changes or is saved.
 
 Not implemented yet: references, rename, code actions, signature help.
 

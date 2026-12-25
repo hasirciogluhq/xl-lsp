@@ -1,0 +1,92 @@
+// stdio: the server as an editor runs it, a process behind two pipes. It has to notice that the
+// client is quiet and publish without another message, and still answer while a check is due.
+//
+// The program starts itself with the argument `serve` as the server.
+from "std" import String, Option, println, format
+from "std/io/fs" import fsWrite
+from "std/io/files" import makeDirAll, removeAll
+from "std/os/args" import fromArgv
+from "std/os/process" import Command, Stdio, executable, id
+from "lsp/server" import serve
+from "lsp/uri" import pathToUri
+from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, writeMessage, quote
+
+/// Reads messages until one contains `part`; an empty text at the end of the stream.
+fn until(server: *Command, part: str) -> String {
+    while true {
+        local msg = readMessage(&server.outPipe)
+        if msg.isNone() { return String() }
+        local body = msg.unwrap()
+        if body.contains(part) { return body }
+    }
+    return String()
+}
+
+fn send(server: *Command, body: String) {
+    writeMessage(&server.inPipe, &body)
+}
+
+fn change(server: *Command, uri: *String, text: str) {
+    send(server, format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"contentChanges\":[{{\"text\":{}}}]}}}}",
+        &quote(uri.asStr()), &quote(text)))
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    if fromArgv(argc, argv).length() > 1 { return serve() }
+    local dir = format("/tmp/xl-lsp-e2e-stdio-{}", id() as i64)
+    makeDirAll(&dir)
+    defer removeAll(&dir)
+    local path = format("{}/main.xl", &dir)
+    local uri = pathToUri(&path)
+    local good = "@entry fn main() -> i32 {\n    return 0\n}\n"
+    fsWrite(path.cstr(), good)
+
+    local server = Command(executable().unwrap())
+    server.arg(String("serve"))
+    server.stdin(Stdio.Piped)
+    server.stdout(Stdio.Piped)
+    if server.start().isSome() {
+        println("the server did not start")
+        return 1
+    }
+    send(&server, String("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"))
+    send(&server, format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"xlang\",\"version\":1,\"text\":{}}}}}}}",
+        &quote(uri.asStr()), &quote(good)))
+    local opened = until(&server, "publishDiagnostics")
+    if !opened.contains("\"diagnostics\":[]") {
+        println("expected no diagnostics on open, got: {}", &opened)
+        return 1
+    }
+
+    // A burst of changes: one result, the one of the last text, and a request is answered before it.
+    for name in ["a", "ab", "abc"] {
+        change(&server, &uri, format("@entry fn main() -> i32 {{\n    return {}\n}}\n", *name).asStr())
+    }
+    send(&server, String("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}"))
+    local reply = until(&server, "\"")
+    if !reply.contains("\"id\":2") {
+        println("expected the reply first, got: {}", &reply)
+        return 1
+    }
+    local typed = until(&server, "publishDiagnostics")
+    if !typed.contains("unknown name `abc`") {
+        println("expected E0706 for `abc`, got: {}", &typed)
+        return 1
+    }
+    change(&server, &uri, good)
+    local fixed = until(&server, "publishDiagnostics")
+    if !fixed.contains("\"diagnostics\":[]") {
+        println("expected the diagnostics cleared, got: {}", &fixed)
+        return 1
+    }
+
+    send(&server, String("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"))
+    send(&server, String("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
+    local status = server.collect()
+    if !status.success {
+        println("the server exited with {}", status.code)
+        return 1
+    }
+    println("e2e/stdio ok")
+    return 0
+}

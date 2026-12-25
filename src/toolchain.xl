@@ -8,6 +8,10 @@
 from "std" import String, Vec, Option, Stream, jsonPointerGet, jsonMembers, jsonText, format
 from "std/os/process" import Command, Stdio
 from "std/os/env" import get
+from "std/sys" import sysPollIn
+#if os == "windows"
+from "std/sys" import sysStdHandle
+#endif
 from "github.com/hasirciogluhq/xl-jsonrpc" import Message
 
 /// How to check one file: the compiler, its arguments (without the file), and why the `xl` way
@@ -16,6 +20,7 @@ export class Checker {
     xlc: String
     args: Vec<String>
     problem: String
+    fromDisk: bool ///< the compiler has no `--overlay`: it checks the file on disk only
 }
 
 /// The checker of the file `path` (absolute).
@@ -52,16 +57,60 @@ export fn checker(path: *String) -> Checker {
     return c
 }
 
-/// Runs `xlc <path> <args> --check --diag-format json --context 0` in the file's directory and
-/// returns its stderr (one JSON diagnostic per line).
-export fn check(c: *Checker, path: *String) -> String {
-    local cmd = Command(c.xlc.clone())
+/// Starts `xlc <path> <args> --check --diag-format json --context 0` in the file's directory, with
+/// `source` as the text of the file (nil: the file on disk). Its stderr is piped: one JSON diagnostic
+/// per line. The caller deletes the command; nil when it cannot start.
+export fn startCheck(c: *Checker, path: *String, source: *String) -> *Command {
+    local cmd = new Command(c.xlc.clone())
     cmd.arg(path.clone())
     for a in c.args { cmd.arg(a.clone()) }
     for a in ["--check", "--diag-format", "json", "--context", "0"] { cmd.arg(String(*a)) }
+    if source != nil {
+        cmd.arg(String("--overlay"))
+        cmd.arg(format("{}=-", path))
+    }
     cmd.cwd(dirOf(path))
-    if cmd.output().isSome() { return String() }
-    return cmd.errText.clone()
+    cmd.stdin(source != nil ? Stdio.Piped : Stdio.Null)
+    cmd.stdout(Stdio.Null)
+    cmd.stderr(Stdio.Piped)
+    if cmd.start().isSome() {
+        delete cmd
+        return nil
+    }
+    if source != nil { cmd.inPipe.write(source) }
+    cmd.inPipe.close()
+    return cmd
+}
+
+/// What `waitInput` saw.
+export enum Ready: i32 {
+    Timeout,
+    Input,
+    Child
+}
+
+/// Waits until the server's `input` or the stderr of `child` can be read, at most `timeoutMs`
+/// (negative: for ever). Either may be nil. When both can be read, the input comes first.
+export fn waitInput(input: *Stream, child: *Command, timeoutMs: i32) -> Ready {
+    local fds: [i32; 2] = [0; 2]
+    local n: usize = 0
+    if input != nil {
+        fds[n] = input.fd
+#if os == "windows"
+        // The wait takes kernel handles; 0 is only this library's name for standard input.
+        if input.fd == 0 { fds[n] = sysStdHandle(0) as i32 }
+#endif
+        n++
+    }
+    if child != nil {
+        fds[n] = child.errPipe.fd
+        n++
+    }
+    if n == 0 { return Ready.Timeout }
+    local ready = sysPollIn(&fds[0], n, timeoutMs)
+    if ready == -1 { return Ready.Timeout }
+    // An error counts as readable: the read that follows reports it.
+    return input != nil && ready <= 0 ? Ready.Input : Ready.Child
 }
 
 /// Runs `xlc <path> <args> --query <kind> --at LINE:COLUMN` in the file's directory, with `source` as

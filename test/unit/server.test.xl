@@ -95,6 +95,11 @@ fn lifecycle(t: *T) {
     expectTrue(t, server.out.get(1).contains("-32601"))
     server.handle(&String("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.xl\"},\"contentChanges\":[{\"text\":\"a\"}]}}"))
     expectEq(t, server.out.length() as i64, 2)
+    // The change is only marked: the check runs once the client is quiet. A saved document goes first.
+    expectEq(t, server.next(), 0)
+    server.handle(&String("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///y.xl\",\"text\":\"b\"}}}"))
+    expectEq(t, server.next(), 1)
+    expectEq(t, server.out.length() as i64, 2)
     server.handle(&String("[1]"))
     expectTrue(t, server.out.get(2).contains("\"id\":null,\"error\":{\"code\":-32600"))
     server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"))
