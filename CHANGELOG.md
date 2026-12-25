@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/hasirciogluhq/xl-lsp/compare/v0.3.0...v0.4.0) (2026-12-25)
+
+
+### Features
+
+* show errors while typing ([00759ef](https://github.com/hasirciogluhq/xl-lsp/commit/00759efa6189b6c838becc33cc5b39579b3ee1c0))
+
 ## [0.3.0](https://github.com/hasirciogluhq/xl-lsp/compare/v0.2.0...v0.3.0) (2026-12-25)
 
 
