@@ -1,8 +1,7 @@
 name: ci
 
-# Builds xl-lsp and runs its unit and e2e tests on Linux, macOS and Windows with the released toolchain
-# pinned in toolchain.env, then cross-builds every release target from Linux (xlc links every
-# executable itself).
+# `xl test` on Linux and Windows, with the newest xl, xlc and stdlib releases and the packages of xlang.toml
+# (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/).
 
 on:
   push:
@@ -13,44 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            host: linux_amd64
-          - os: ubuntu-24.04-arm
-            host: linux_arm64
-          # macos-off: the macOS runners are too short for now; take the comment signs away to turn it on again.
-          # - os: macos-14
-          #   host: darwin_arm64
-          - os: windows-2025
-            host: windows_amd64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/toolchain.sh ${{ matrix.host }} "$RUNNER_TEMP/tc"
-      - name: Unit
-        run: test/unit/run.sh "$XLC"
-      - name: E2E
-        run: test/e2e/run.sh "$XLC"
-
-  cross:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/toolchain.sh linux_amd64 "$RUNNER_TEMP/tc"
-      - name: Build every target
-        run: scripts/dist.sh "$RUNNER_TEMP/dist" 0.0.0-dev
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
