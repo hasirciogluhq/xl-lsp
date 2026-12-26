@@ -1,0 +1,218 @@
+// editor: an LSP client for the end-to-end tests. It runs the server as an editor does, a process behind two pipes,
+// with a home of its own: nothing the tests do reaches the caches or the packages of the user.
+//
+// The test program starts itself with the argument `serve` as the server. The compiler and the stdlib are those that
+// `xl env --json` (or `$XLC` with `$XLANG_STD`) names outside; the tests need a compiler with `--serve`.
+from "std" import String, Vec, Option, println, format, sleepMs, threadStart, trim, toI64
+from "std/io/fs" import fsWrite
+from "std/io/files" import makeDirAll, removeAll
+from "std/os/env" import get
+from "std/os/process" import Command, Stdio, executable, id, exists, kill
+from "github.com/hasirciogluhq/xl-jsonrpc" import Message, readMessage, writeMessage, quote
+
+/// After so many milliseconds a test program has failed.
+const LIMIT: u64 = 120000
+
+/// The compiler and the stdlib of the machine.
+export class Toolchain {
+    xlc: String
+    std: String
+
+    fn init(self) {
+        local env = Command(get(&String("XL")).unwrapOr(String("xl")))
+        for a in ["env", "--json", "x.xl"] { env.arg(String(*a)) }
+        env.output()
+        local m = Message(env.outText.clone())
+        self.xlc = get(&String("XLC")).unwrapOr(m.string("/xlc"))
+        self.std = get(&String("XLANG_STD")).unwrapOr(m.string("/std"))
+        threadStart(endLate, nil)
+    }
+
+    fn serves(self) -> bool {
+        local help = Command(self.xlc.clone())
+        help.arg(String("--help"))
+        help.output()
+        return help.outText.contains("--serve")
+    }
+}
+
+export class Editor {
+    dir: String         ///< the files of the test; deleted with the editor
+    server: Command
+    failed: bool
+    lastId: i32
+    version: i32
+
+    /// `name` tells the directories of the tests apart.
+    fn init(self, name: str) {
+        self.dir = format("/tmp/xl-lsp-e2e-{}-{}", name, id())
+        makeDirAll(&self.dir)
+        self.server = Command(executable().unwrap())
+    }
+
+    fn drop(self) {
+        self.server.kill()
+        self.server.wait()
+        removeAll(&self.dir)
+    }
+
+    /// Starts the server and says what the client can do.
+    fn start(self, xlc: *String, std: *String) {
+        self.server.arg(String("serve"))
+        self.server.env(String("XLC"), xlc.clone())
+        self.server.env(String("XLANG_STD"), std.clone())
+        for name in ["XLANG_HOME", "HOME", "USERPROFILE", "XDG_CACHE_HOME", "LOCALAPPDATA"] {
+            self.server.env(String(*name), self.path("home"))
+        }
+        self.server.stdin(Stdio.Piped)
+        self.server.stdout(Stdio.Piped)
+        if self.server.start().isSome() { self.fail("the server did not start") }
+        self.request("initialize", "{\"capabilities\":{\"window\":{\"workDoneProgress\":true}}}")
+        self.reply()
+        self.notify("initialized", "{}")
+    }
+
+    fn path(self, name: str) -> String { return format("{}/{}", &self.dir, name) }
+
+    fn uri(self, name: str) -> String { return format("file://{}/{}", &self.dir, name) }
+
+    /// Writes a file of the test, with its directory.
+    fn write(self, name: str, text: str) {
+        local path = self.path(name)
+        makeDirAll(&path.slice(0, path.findLast("/") as usize))
+        fsWrite(path.cstr(), text)
+    }
+
+    fn send(self, body: String) { writeMessage(&self.server.inPipe, &body) }
+
+    fn notify(self, method: str, params: str) { self.send(format("{{\"jsonrpc\":\"2.0\",\"method\":\"{}\",\"params\":{}}}", method, params)) }
+
+    /// Sends a request; `reply` waits for its answer.
+    fn request(self, method: str, params: str) {
+        self.lastId++
+        self.send(format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"{}\",\"params\":{}}}", self.lastId, method, params))
+    }
+
+    fn open(self, name: str, text: str) {
+        self.version++
+        self.notify("textDocument/didOpen", format("{{\"textDocument\":{{\"uri\":\"{}\",\"languageId\":\"xlang\",\"version\":{},\"text\":{}}}}}",
+            &self.uri(name), self.version, &quote(text)).asStr())
+    }
+
+    fn change(self, name: str, text: str) {
+        self.version++
+        self.notify("textDocument/didChange", format("{{\"textDocument\":{{\"uri\":\"{}\",\"version\":{}}},\"contentChanges\":[{{\"text\":{}}}]}}",
+            &self.uri(name), self.version, &quote(text)).asStr())
+    }
+
+    fn close(self, name: str) { self.about("textDocument/didClose", name) }
+
+    fn about(self, method: str, name: str) {
+        self.notify(method, format("{{\"textDocument\":{{\"uri\":\"{}\"}}}}", &self.uri(name)).asStr())
+    }
+
+    /// The answer to `method` at `line`:`character` (from 0) of the file `name`.
+    fn ask(self, method: str, name: str, line: i32, character: i32) -> String {
+        self.request(format("textDocument/{}", method).asStr(), format("{{\"textDocument\":{{\"uri\":\"{}\"}},\"position\":{{\"line\":{},\"character\":{}}}}}",
+            &self.uri(name), line, character).asStr())
+        return self.reply()
+    }
+
+    /// The next message, empty at the end. A request of the server is accepted on the way.
+    fn next(self) -> String {
+        switch readMessage(&self.server.outPipe) {
+            case Option.Some(body) {
+                local m = Message(body.clone())
+                if m.id.length() != 0 && m.method.length() != 0 {
+                    self.send(format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", &m.id))
+                }
+                return body.clone()
+            }
+            case Option.None { return String() }
+        }
+    }
+
+    /// The first message that contains `part`; empty at the end.
+    fn until(self, part: str) -> String {
+        while true {
+            local body = self.next()
+            if body.length() == 0 || body.contains(part) { return body }
+        }
+        return String()
+    }
+
+    fn reply(self) -> String { return self.until(format("\"id\":{},", self.lastId).asStr()) }
+
+    /// Reads until the diagnostics of the file `name` contain `part`.
+    fn shows(self, name: str, part: str) {
+        local head = format("\"uri\":\"{}\"", &self.uri(name))
+        local last = String()
+        while true {
+            local body = self.until("publishDiagnostics")
+            if body.length() == 0 {
+                self.fail(format("{} never showed {}; last: {}", name, part, &last).asStr())
+                return
+            }
+            if !body.contains(head.asStr()) { continue }
+            if body.contains(part) { return }
+            last = body
+        }
+    }
+
+    fn expect(self, what: str, text: *String, part: str) {
+        if !text.contains(part) { self.fail(format("{}: expected {}, got: {}", what, part, text).asStr()) }
+    }
+
+    fn check(self, what: str, ok: bool) { if !ok { self.fail(what) } }
+
+    fn fail(self, message: str) {
+        println("FAIL {}", message)
+        self.failed = true
+    }
+
+    /// The processes the server runs, where the system can tell (macOS and Linux).
+    fn compilers(self) -> Vec<i32> {
+        local out = Vec<i32>()
+        local list = Command(String("pgrep"))
+        list.arg(String("-P"))
+        list.arg(format("{}", self.server.pid))
+        if list.output().isSome() { return out }
+        for line in list.outText.lines() {
+            local pid: i64 = 0
+            if toI64(line, &pid) { out.push(pid as i32) }
+        }
+        return out
+    }
+
+    /// Ends the server as a client does, and returns its exit code.
+    fn shutdown(self) -> i32 {
+        self.request("shutdown", "null")
+        self.reply()
+        self.notify("exit", "null")
+        return self.server.wait().code
+    }
+
+    /// The exit code of the test.
+    fn done(self, name: str) -> i32 {
+        println("e2e/{} {}", name, self.failed ? "failed" : "ok")
+        return self.failed ? 1 : 0
+    }
+}
+
+/// Ends the program; the server sees its pipe close and ends too.
+fn endLate(_: *void) {
+    sleepMs(LIMIT)
+    println("FAIL the test took too long")
+    kill(id())
+}
+
+/// Whether the process is gone within ten seconds.
+export fn isGone(pid: i32) -> bool {
+    for _ in 0..500 {
+        if !exists(pid) { return true }
+        sleepMs(20)
+    }
+    return false
+}
+
+export fn end(pid: i32) { kill(pid) }

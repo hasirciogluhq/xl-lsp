@@ -1,0 +1,130 @@
+// findings: which diagnostics the client shows for which file.
+//
+// Each open file is checked as a program of its own, so one file can be named by several checks. This keeps a
+// list per checked file and named file, and publishes for a file what all of them found. A list of an open file
+// counts only while it is about the text the client has now.
+from "std" import String, Vec, Option, format, join
+from "github.com/hasirciogluhq/xl-jsonrpc" import quote
+from "client" import Client
+from "diagnostics" import FileDiagnostics
+from "documents" import Documents
+from "uri" import pathToUri
+#if test
+from "std" import assert, split
+#endif
+
+/// What the check of `root` found in one file.
+struct Found {
+    root: String
+    file: FileDiagnostics
+}
+
+export class Findings {
+    client: *Client         ///< lent, as the documents
+    docs: *Documents
+    list: Vec<Found>
+
+    fn init(self, client: *Client, docs: *Documents) {
+        self.client = client
+        self.docs = docs
+    }
+
+    /// Takes the result of a check of `root` in place of the last one and publishes every file one of them names.
+    fn take(self, root: *String, files: Vec<FileDiagnostics>) {
+        local before = self.remove(root)
+        local named = Vec<String>()
+        for file in files {
+            named.push(file.path.clone())
+            self.list.push(Found { root: root.clone(), file: FileDiagnostics { path: file.path.clone(), version: file.version, items: file.items.clone() } })
+        }
+        for path in named { self.publish(path) }
+        for path in before { if !named.contains(path) { self.publish(path) } }
+    }
+
+    /// Drops what the checks of `root` found.
+    fn forget(self, root: *String) { for path in self.remove(root) { self.publish(path) } }
+
+    /// Removes the lists of `root` and returns the files they are about.
+    fn remove(self, root: *String) -> Vec<String> {
+        local paths = Vec<String>()
+        for f in self.list { if f.root.equals(root) { paths.push(f.file.path.clone()) } }
+        self.list.retain(|f: *Found| !f.root.equals(root))
+        return paths
+    }
+
+    fn publish(self, path: *String) {
+        local uri = pathToUri(path)
+        local open: Option<i64> = Option.None
+        switch self.docs.find(path) {
+            case Option.Some(doc) {
+                uri = doc.uri.clone()
+                open = Option.Some(doc.version)
+            }
+            case Option.None { }
+        }
+        local items = Vec<String>()
+        local fresh = false
+        local stale = false
+        for f in self.list {
+            if !f.file.path.equals(path) { continue }
+            if open.isSome() && !isVersion(&f.file.version, open.unwrapOr(0)) {
+                stale = true
+                continue
+            }
+            fresh = true
+            for item in f.file.items { if !items.contains(item) { items.push(item.clone()) } }
+        }
+        // Only about an older text: what is shown stays until the check of the new one.
+        if stale && !fresh { return }
+        local version = String()
+        if open.isSome() { version = format("\"version\":{},", open.unwrapOr(0)) }
+        self.client.notify("textDocument/publishDiagnostics",
+            &format("{{\"uri\":{},{}\"diagnostics\":[{}]}}", &quote(uri.asStr()), &version, &join(&items, ",")))
+    }
+}
+
+fn isVersion(read: *Option<i64>, version: i64) -> bool {
+    switch *read {
+        case Option.Some(v) { return v == version }
+        case Option.None { return false }
+    }
+}
+
+#if test
+/// `items` are separated by commas.
+fn file(path: str, version: Option<i64>, items: str) -> FileDiagnostics {
+    return FileDiagnostics { path: String(path), version: version, items: items.len == 0 ? Vec<String>() : split(items, ",") }
+}
+
+fn one(f: FileDiagnostics) -> Vec<FileDiagnostics> {
+    local out = Vec<FileDiagnostics>()
+    out.push(f)
+    return out
+}
+
+@test fn aFileShowsWhatAllChecksFound() {
+    local client = Client(true)
+    local docs = Documents()
+    local findings = Findings(&client, &docs)
+    findings.take(&String("/a.xl"), one(file("/lib.xl", Option.None, "1,2")))
+    findings.take(&String("/b.xl"), one(file("/lib.xl", Option.None, "2,3")))
+    assert!(client.sent.last().contains("{\"uri\":\"file:///lib.xl\",\"diagnostics\":[1,2,3]}"))
+    findings.forget(&String("/a.xl"))
+    assert!(client.sent.last().contains("\"diagnostics\":[2,3]"))
+    // The next result does not name the file any more.
+    findings.take(&String("/b.xl"), one(file("/b.xl", Option.None, "")))
+    assert!(client.sent.last().contains("{\"uri\":\"file:///lib.xl\",\"diagnostics\":[]}"))
+}
+
+@test fn aListAboutAnOlderTextIsNotShown() {
+    local client = Client(true)
+    local docs = Documents()
+    local path = String("/a.xl")
+    docs.put(&String("file:///%61.xl"), &path, 2, String())
+    local findings = Findings(&client, &docs)
+    findings.take(&String("/b.xl"), one(file("/a.xl", Option.Some(1), "old")))
+    assert!(client.sent.isEmpty())
+    findings.take(&path, one(file("/a.xl", Option.Some(2), "new")))
+    assert!(client.sent.last().contains("{\"uri\":\"file:///%61.xl\",\"version\":2,\"diagnostics\":[new]}"))
+}
+#endif

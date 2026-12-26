@@ -1,0 +1,47 @@
+// documents: the files the client has open, with their unsaved texts.
+from "std" import String, Vec, Option, assert
+
+/// One open file.
+export struct Document {
+    uri: String     ///< as the client wrote it
+    path: String
+    version: i64
+    text: String
+}
+
+export class Documents {
+    list: Vec<Document>
+
+    fn init(self) { self.list = Vec<Document>() }
+
+    /// Opens the file, or gives an open one its new text.
+    fn put(self, uri: *String, path: *String, version: i64, text: String) {
+        switch self.find(path) {
+            case Option.Some(doc) {
+                doc.version = version
+                doc.text = text
+            }
+            case Option.None { self.list.push(Document { uri: uri.clone(), path: path.clone(), version: version, text: text }) }
+        }
+    }
+
+    /// The open file, valid until the next `put` or `close`.
+    fn find(self, path: *String) -> Option<*Document> {
+        for doc in self.list { if doc.path.equals(path) { return Option.Some(doc) } }
+        return Option.None
+    }
+
+    fn close(self, path: *String) { self.list.retain(|doc: *Document| !doc.path.equals(path)) }
+}
+
+@test fn anOpenFileKeepsItsLastText() {
+    local docs = Documents()
+    local path = String("/p/a.xl")
+    docs.put(&String("file:///p/a.xl"), &path, 1, String("one"))
+    docs.put(&String("file:///p/a.xl"), &path, 2, String("two"))
+    assert!(docs.list.length() == 1)
+    local doc = docs.find(&path).unwrap()
+    assert!(doc.version == 2 && doc.text.equals("two"))
+    docs.close(&path)
+    assert!(docs.find(&path).isNone())
+}

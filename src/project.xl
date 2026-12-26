@@ -1,0 +1,905 @@
+// project: one project and its `xlc --serve`.
+//
+// The project owns the facts: which files the client has open in it, which of them need a check and when, which
+// questions wait for an answer, and what became of the compiler. The processes are the system's (system.xl); what
+// they write comes in through `event`, and what is due at a time through `tick`. Nothing here waits.
+//
+//   setup      `xl env --json` for the options, then `xlc --help` for whether it can serve, both beside the rest
+//   process    started with every open text; changes go straight through; ended by `stop`
+//   checks     each open file is a root file of its own; a changed one is checked once typing stops for a moment,
+//              the others of the project when it stops for longer, because they may import it
+//   crashes    a process that ends by itself is started again after a pause that grows, until it ended too often
+from "std" import String, Vec, Option, format
+from "github.com/hasirciogluhq/xl-jsonrpc" import Message
+from "client" import Client, CONTENT_MODIFIED, REQUEST_CANCELLED
+from "diagnostics" import filesOf
+from "documents" import Documents
+from "findings" import Findings
+from "positions" import Columns, offsetAt, columnAt
+from "progress" import Progress
+from "semantic" import Spot, hover, locations, completions
+from "serve" import LineCutter, textLine, closeLine, checkLine, placeLine, cancelLine, shutdownLine, elements, integer, number
+from "system" import System, Event, Ending
+from "take" import take
+from "toolchain" import Setup, setupOf, environmentLaunch, helpLaunch, serveLaunch, configurationFiles, dirOf, isBelow
+#if test
+from "std" import assert
+from "system" import FakeSystem
+#endif
+
+// All times are milliseconds.
+/// How long the client is quiet before a changed file is checked.
+const QUIET: i64 = 100
+/// How long before the files that may import a changed one are checked.
+const OTHERS_QUIET: i64 = 1000
+/// The pause before the first restart of a process that ended by itself; it doubles with each.
+const RESTART_PAUSE: i64 = 250
+/// So many ends in a row, and the process is left alone until a text changes.
+const CRASH_LIMIT: i32 = 5
+/// A process that lived this long did not end over what it was started with.
+const HEALTHY_LIFE: i64 = 60000
+/// How often a setup with a problem is looked up again: installing a package changes no file of the project.
+const PROBLEM_RETRY: i64 = 10000
+const NEVER: i64 = 0x7FFFFFFFFFFFFFFF
+
+/// The compilers that were asked what they can do.
+export class Compilers {
+    known: Vec<Compiler>
+
+    /// Whether the compiler can serve; None when it was not asked since its file changed.
+    fn serves(self, xlc: *String, stamp: *String) -> Option<bool> {
+        for c in self.known { if c.xlc.equals(xlc) && c.stamp.equals(stamp) { return Option.Some(c.serves) } }
+        return Option.None
+    }
+}
+
+struct Compiler {
+    xlc: String
+    stamp: String
+    serves: bool
+}
+
+/// What became of `xlc --serve`.
+enum Phase {
+    Waiting         ///< for the setup
+    Running(u32)
+    Pausing(i64)    ///< until then, after it ended by itself
+    Stopped         ///< it ended too often: until a text changes
+    Refused         ///< this compiler cannot serve: until the setup changes
+}
+
+/// The search for the setup.
+enum Lookup {
+    None
+    Environment(u32)
+    Help(u32)
+}
+
+/// An open file that is checked.
+struct Checked {
+    path: String
+    due: i64        ///< when; 0 for not
+    id: u64         ///< of the check that is not answered, 0 for none
+}
+
+export enum Wanted: u8 { Hover, Definition, Completion }
+
+/// A request of the client about a place.
+struct Question {
+    id: u64             ///< that of the compiler's request, 0 while it is not sent
+    reply: String       ///< the id of the client, raw JSON
+    what: Wanted
+    path: String
+    version: i64        ///< of the text the place is in
+    line: u64           ///< as the client counts, from 0
+    character: u64
+    at: usize           ///< the offset in the text
+    column: u64         ///< as the compiler counts, from 1
+    dropped: bool       ///< the client took it back
+}
+
+export enum Edit: u8 { Opened, Changed, Closed }
+
+export class Project {
+    dir: String             ///< that of its xlang.toml; empty for the files outside a project
+    system: System          ///< lent, as the four below
+    client: *Client
+    docs: *Documents
+    findings: *Findings
+    compilers: *Compilers
+    progress: Progress
+    phase: Phase
+    lookup: Lookup
+    found: String           ///< what the program of `lookup` wrote so far
+    candidate: Setup        ///< the setup whose compiler is asked for help
+    setup: Setup            ///< the one in use
+    xlcStamp: String        ///< of its compiler, when the setup was taken
+    configuration: String   ///< the texts that decide the setup, when it was looked up
+    lookedAt: i64
+    checked: Vec<Checked>
+    questions: Vec<Question>
+    lines: LineCutter
+    lastId: u64
+    startedAt: i64
+    spoke: bool             ///< the process answered something
+    crashes: i32
+    told: bool              ///< the user knows that it ends all the time
+
+    fn init(self, dir: String, system: System, client: *Client, docs: *Documents, findings: *Findings, compilers: *Compilers) {
+        self.dir = dir
+        self.system = system
+        self.client = client
+        self.docs = docs
+        self.findings = findings
+        self.compilers = compilers
+        self.progress = Progress(client)
+        self.phase = Phase.Waiting
+        self.lookup = Lookup.None
+    }
+
+    // ---- the files ----
+
+    fn has(self, path: *String) -> bool {
+        for c in self.checked { if c.path.equals(path) { return true } }
+        return false
+    }
+
+    fn isEmpty(self) -> bool { return self.checked.isEmpty() }
+
+    /// Takes a file the client opened as one of this project; the first one starts it.
+    fn add(self, path: *String) {
+        self.checked.push(Checked { path: path.clone(), due: self.system.now(), id: 0 })
+        if self.checked.length() == 1 { self.lookUp() }
+    }
+
+    fn remove(self, path: *String) {
+        self.refuseQuestions(path)
+        self.checked.retain(|c: *Checked| !c.path.equals(path))
+        self.findings.forget(path)
+    }
+
+    /// Whether a program of this project can read `path`: also a file of a package that is edited with it.
+    fn sees(self, path: *String) -> bool {
+        if self.has(path) || isBelow(path, &self.dir) { return true }
+        for root in self.setup.own { if isBelow(path, &root.dir) { return true } }
+        return false
+    }
+
+    /// The client changed the open file `path`, of this project or not. The new text is in the documents.
+    fn edited(self, path: *String, how: Edit) {
+        if !self.sees(path) { return }
+        switch self.docs.find(path) {
+            case Option.Some(doc) {
+                switch how {
+                    case Edit.Opened { self.write(textLine("open", path, doc.version, &doc.text)) }
+                    case Edit.Changed { self.write(textLine("change", path, doc.version, &doc.text)) }
+                    case Edit.Closed { self.write(closeLine(path)) }
+                }
+                // The compiler reads what it read before.
+                local same = how != Edit.Changed && self.system.read(path).equals(&doc.text)
+                self.schedule(path, how == Edit.Opened ? 0 : QUIET, !same)
+            }
+            case Option.None { return }
+        }
+        self.refuseQuestions(path)
+        switch self.phase {
+            case Phase.Stopped {
+                self.crashes = CRASH_LIMIT - 1
+                self.phase = Phase.Pausing(self.system.now() + OTHERS_QUIET)
+            }
+            default { }
+        }
+    }
+
+    /// The client wrote the file to disk, perhaps with others that are not open.
+    fn saved(self, path: *String) {
+        if !self.sees(path) { return }
+        self.schedule(path, 0, true)
+        if self.setup.problem.length() != 0 { self.lookUp() }
+    }
+
+    /// Checks `path` in `pause`, and with `others` the rest of the files later.
+    fn schedule(self, path: *String, pause: i64, others: bool) {
+        local now = self.system.now()
+        for c in self.checked {
+            if c.path.equals(path) {
+                c.id = 0
+                c.due = now + pause
+            } else if others && (c.due == 0 || c.due > now + QUIET) {
+                c.due = now + OTHERS_QUIET
+            }
+        }
+    }
+
+    // ---- the setup ----
+
+    /// Looks the setup up again, beside the process that runs.
+    fn lookUp(self) {
+        self.endLookup()
+        self.configuration = self.configurationText()
+        self.lookedAt = self.system.now()
+        self.found = String()
+        switch self.system.start(&environmentLaunch(self.system, &self.fileOnDisk())) {
+            case Option.Some(id) { self.lookup = Lookup.Environment(id) }
+            case Option.None { self.judge(setupOf(&String(), self.system)) }
+        }
+    }
+
+    /// A source file to ask `xl env` about: it refuses one that only the editor has, and a directory. All files of a
+    /// project have the same answer.
+    fn fileOnDisk(self) -> String {
+        for c in self.checked { if self.system.stamp(&c.path).length() != 0 { return c.path.clone() } }
+        if self.dir.length() != 0 {
+            for name in ["index.xl", "main.xl", "src/index.xl", "src/main.xl"] {
+                local path = format("{}/{}", &self.dir, *name)
+                if self.system.stamp(&path).length() != 0 { return path }
+            }
+        }
+        return self.checked.first().path.clone()
+    }
+
+    fn endLookup(self) {
+        switch self.lookup {
+            case Lookup.Environment(id) { self.system.dismiss(id) }
+            case Lookup.Help(id) { self.system.dismiss(id) }
+            case Lookup.None { }
+        }
+        self.lookup = Lookup.None
+    }
+
+    fn configurationText(self) -> String {
+        local out = String()
+        for file in configurationFiles(&self.dir, self.system) {
+            out.append(self.system.read(file))
+            out.push(0)
+        }
+        return out
+    }
+
+    /// Looks for a changed configuration or compiler.
+    fn watch(self) {
+        switch self.lookup {
+            case Lookup.None { }
+            case Lookup.Environment, Lookup.Help { return }
+        }
+        local problem = self.setup.problem.length() != 0 && self.system.now() - self.lookedAt >= PROBLEM_RETRY
+        if problem || !self.configurationText().equals(&self.configuration)
+            || !self.system.stamp(&self.setup.xlc).equals(&self.xlcStamp) { self.lookUp() }
+    }
+
+    /// Asks the compiler of `setup` whether it can serve, unless that is known.
+    fn judge(self, setup: Setup) {
+        self.candidate = setup
+        self.found = String()
+        local xlc = &self.candidate.xlc
+        if xlc.length() == 0 {
+            self.adopt(false)
+            return
+        }
+        local stamp = self.system.stamp(xlc)
+        switch self.compilers.serves(xlc, &stamp) {
+            case Option.Some(serves) { self.adopt(serves) }
+            case Option.None {
+                switch self.system.start(&helpLaunch(xlc)) {
+                    case Option.Some(id) { self.lookup = Lookup.Help(id) }
+                    case Option.None { self.adopt(false) }
+                }
+            }
+        }
+    }
+
+    fn helped(self) {
+        local xlc = &self.candidate.xlc
+        local serves = self.found.contains("--serve")
+        self.compilers.known.push(Compiler { xlc: xlc.clone(), stamp: self.system.stamp(xlc), serves: serves })
+        self.adopt(serves)
+    }
+
+    /// Takes the candidate as the setup and starts its compiler, unless it runs already.
+    fn adopt(self, serves: bool) {
+        local setup = take(&self.candidate, Setup())
+        local stamp = self.system.stamp(&setup.xlc)
+        local same = setup.sameAs(&self.setup) && stamp.equals(&self.xlcStamp)
+        if setup.problem.length() != 0 && !setup.problem.equals(&self.setup.problem) { self.client.log(&setup.problem) }
+        self.setup = setup
+        self.xlcStamp = stamp
+        if !serves {
+            self.refuse(self.whyNot())
+            return
+        }
+        switch self.phase {
+            case Phase.Running, Phase.Pausing, Phase.Stopped { if same { return } }
+            case Phase.Waiting, Phase.Refused { }
+        }
+        self.halt()
+        self.crashes = 0
+        self.told = false
+        self.launch()
+    }
+
+    /// Why the setup has no compiler that can serve, as a text for the user.
+    fn whyNot(self) -> String {
+        if self.setup.xlc.length() == 0 || !self.wasHelped() {
+            local problem = self.setup.problem.length() != 0 ? self.setup.problem.clone() : String("it did not start")
+            return format("xl-lsp cannot run the compiler `{}`: {}. Install one with `xl lc install`; formatting works without it.",
+                &self.setup.xlc, &problem)
+        }
+        return format("xl-lsp needs an xlc with `--serve`, newer than v1.0.0-rc.22; {} has none. Update it with `xl lc install`; formatting works without it.",
+            &self.setup.xlc)
+    }
+
+    fn wasHelped(self) -> bool { return self.compilers.serves(&self.setup.xlc, &self.xlcStamp).isSome() }
+
+    /// The setup cannot serve: nothing is asked of it until it changes.
+    fn refuse(self, message: String) {
+        self.halt()
+        self.phase = Phase.Refused
+        self.client.showOnce(&message)
+        self.answerNothing()
+        for c in self.checked { self.findings.forget(&c.path) }
+    }
+
+    // ---- the process ----
+
+    fn launch(self) {
+        local dir = self.dir.length() != 0 ? self.dir.clone() : dirOf(&self.checked.first().path)
+        switch self.system.start(&serveLaunch(&self.setup, &dir)) {
+            case Option.Some(id) { self.phase = Phase.Running(id) }
+            case Option.None {
+                self.refuse(format("xl-lsp cannot run the compiler `{}`; formatting works without it.", &self.setup.xlc))
+                return
+            }
+        }
+        self.startedAt = self.system.now()
+        self.spoke = false
+        self.lines = LineCutter()
+        for doc in self.docs.list { if self.sees(&doc.path) { self.write(textLine("open", &doc.path, doc.version, &doc.text)) } }
+        for c in self.checked {
+            c.id = 0
+            c.due = self.startedAt
+        }
+        self.sendChecks()
+        for q in self.questions { self.send(q) }
+    }
+
+    /// Writes a line to the process; nothing when none runs, because the next one gets every open text.
+    fn write(self, line: String) {
+        switch self.phase {
+            case Phase.Running(id) { self.system.write(id, line) }
+            default { }
+        }
+    }
+
+    /// Ends the process. What it was asked stays to be asked again.
+    fn halt(self) {
+        switch self.phase {
+            case Phase.Running(id) {
+                self.system.write(id, shutdownLine())
+                self.system.dismiss(id)
+            }
+            default { }
+        }
+        self.phase = Phase.Waiting
+        self.progress.end(&String("stopped"))
+        for q in self.questions { q.id = 0 }
+        for c in self.checked { c.id = 0 }
+    }
+
+    /// Ends everything that belongs to the project.
+    fn stop(self) {
+        self.endLookup()
+        self.halt()
+        self.answerNothing()
+    }
+
+    /// The process ended by itself.
+    fn ended(self, ending: *Ending) {
+        local why = ending.errors.trim()
+        // It says so with these codes when it cannot use its options; the same ones would fail again.
+        if !self.spoke && (ending.code == 1 || ending.code == 2) && why.length() != 0 {
+            self.refuse(format("`xlc --serve` cannot start for {}: {}", &self.name(), &why))
+            return
+        }
+        local now = self.system.now()
+        if now - self.startedAt >= HEALTHY_LIFE {
+            self.crashes = 0
+            self.told = false
+        }
+        self.crashes++
+        self.client.log(&format("`xlc --serve` of {} ended with code {}: {}", &self.name(), ending.code, &why))
+        self.phase = Phase.Waiting
+        self.halt()
+        self.answerNothing()
+        if self.crashes < CRASH_LIMIT {
+            self.phase = Phase.Pausing(now + (RESTART_PAUSE << (self.crashes - 1)))
+            return
+        }
+        self.phase = Phase.Stopped
+        if self.told { return }
+        self.told = true
+        self.client.show(&format("The compiler ended {} times for {}. It is started again when a file changes; the log has the reason.",
+            self.crashes, &self.name()))
+    }
+
+    fn name(self) -> String { return self.dir.length() != 0 ? self.dir.clone() : String("the files outside a project") }
+
+    /// Takes an event when it is about a process of this project.
+    fn event(self, event: *Event) -> bool {
+        switch *event {
+            case Event.Output(id, text) {
+                if self.isLookup(id) {
+                    self.found.append(&text)
+                    return true
+                }
+                if !self.isProcess(id) { return false }
+                for line in self.lines.add(&text) { if line.length() != 0 { self.answer(&Message(line.clone())) } }
+                return true
+            }
+            case Event.Ended(id, ending) {
+                if self.isProcess(id) {
+                    self.ended(&ending)
+                    return true
+                }
+                if !self.isLookup(id) { return false }
+                local lookup = self.lookup
+                self.lookup = Lookup.None
+                switch lookup {
+                    case Lookup.Environment { self.judge(setupOf(&self.found, self.system)) }
+                    case Lookup.Help { self.helped() }
+                    case Lookup.None { }
+                }
+                return true
+            }
+        }
+    }
+
+    fn isLookup(self, id: u32) -> bool {
+        switch self.lookup {
+            case Lookup.Environment(own) { return own == id }
+            case Lookup.Help(own) { return own == id }
+            case Lookup.None { return false }
+        }
+    }
+
+    fn isProcess(self, id: u32) -> bool {
+        switch self.phase {
+            case Phase.Running(own) { return own == id }
+            default { return false }
+        }
+    }
+
+    // ---- time ----
+
+    /// Does what is due.
+    fn tick(self) {
+        local now = self.system.now()
+        switch self.phase {
+            case Phase.Pausing(until) { if now >= until { self.launch() } }
+            case Phase.Running { self.sendChecks() }
+            case Phase.Waiting, Phase.Stopped, Phase.Refused { }
+        }
+    }
+
+    /// When `tick` has something to do next.
+    fn nextAt(self) -> i64 {
+        switch self.phase {
+            case Phase.Pausing(until) { return until }
+            case Phase.Running {
+                local first = NEVER
+                for c in self.checked { if c.due != 0 && c.due < first { first = c.due } }
+                return first
+            }
+            case Phase.Waiting, Phase.Stopped, Phase.Refused { return NEVER }
+        }
+    }
+
+    fn sendChecks(self) {
+        local now = self.system.now()
+        for c in self.checked {
+            if c.due == 0 || c.due > now { continue }
+            self.lastId++
+            c.id = self.lastId
+            c.due = 0
+            self.write(checkLine(c.id, &c.path))
+        }
+    }
+
+    // ---- the questions ----
+
+    /// Asks what the client asked with the request `reply` about the place `line`:`character` of an open file.
+    fn ask(self, reply: *String, what: Wanted, path: *String, line: u64, character: u64) {
+        switch self.phase {
+            case Phase.Pausing, Phase.Stopped, Phase.Refused {
+                self.client.reply(reply, &nothing(what))
+                return
+            }
+            case Phase.Waiting, Phase.Running { }
+        }
+        switch self.docs.find(path) {
+            case Option.Some(doc) {
+                local at = offsetAt(&doc.text, line, character, self.client.utf8)
+                self.questions.push(Question { id: 0, reply: reply.clone(), what: what, path: path.clone(), version: doc.version,
+                    line: line, character: character, at: at, column: columnAt(&doc.text, at), dropped: false })
+                self.send(self.questions.last())
+            }
+            case Option.None { self.client.reply(reply, &nothing(what)) }
+        }
+    }
+
+    fn send(self, q: *Question) {
+        if q.id != 0 || !self.isRunning() { return }
+        self.lastId++
+        q.id = self.lastId
+        self.write(placeLine(q.what == Wanted.Completion ? "complete" : "symbol", q.id, &q.path, q.line + 1, q.column))
+    }
+
+    fn isRunning(self) -> bool {
+        switch self.phase {
+            case Phase.Running { return true }
+            default { return false }
+        }
+    }
+
+    /// The client takes the request `reply` back; false when this project does not have it.
+    fn cancel(self, reply: *String) -> bool {
+        for q, i in self.questions {
+            if !q.reply.equals(reply) { continue }
+            if q.id == 0 {
+                self.client.refuse(reply, REQUEST_CANCELLED, "cancelled")
+                self.questions.remove(i)
+            } else if !q.dropped {
+                q.dropped = true
+                self.write(cancelLine(q.id))
+            }
+            return true
+        }
+        return false
+    }
+
+    /// The text of `path` is another one: the questions that are not sent yet lose their place. The compiler cancels the
+    /// others itself.
+    fn refuseQuestions(self, path: *String) {
+        for q in self.questions {
+            if q.id == 0 && q.path.equals(path) { self.client.refuse(&q.reply, CONTENT_MODIFIED, "the text changed") }
+        }
+        self.questions.retain(|q: *Question| q.id != 0 || !q.path.equals(path))
+    }
+
+    /// Answers every question as if the compiler knew nothing.
+    fn answerNothing(self) {
+        for q in self.questions { self.client.reply(&q.reply, &nothing(q.what)) }
+        self.questions.clear()
+    }
+
+    // ---- the answers ----
+
+    /// Takes one line of the process.
+    fn answer(self, m: *Message) {
+        self.spoke = true
+        if m.string("/event").length() != 0 {
+            if m.string("/event").equals("progress") { self.progress.event(m) }
+            return
+        }
+        local id = number(m, "/id")
+        if id == 0 {
+            local problem = m.string("/error/message")
+            if problem.length() != 0 { self.client.log(&format("xlc: {}", &problem)) }
+            return
+        }
+        for c in self.checked {
+            if c.id != id { continue }
+            c.id = 0
+            self.takeCheck(c, m)
+            return
+        }
+        for q, i in self.questions {
+            if q.id != id { continue }
+            local question = self.questions.remove(i)
+            self.takeRows(&question, m)
+            return
+        }
+        // Of a check or a question that a newer one replaced.
+    }
+
+    fn takeCheck(self, c: *Checked, m: *Message) {
+        local problem = m.string("/error/message")
+        if problem.length() != 0 {
+            self.client.log(&format("the check of {} failed: {}", &c.path, &problem))
+            return
+        }
+        if m.raw("/cancelled").equals("true") {
+            // Only a newer check of the file makes this one needless.
+            if c.due == 0 { c.due = self.system.now() + QUIET }
+            return
+        }
+        if !self.isCurrent(&c.path, integer(m, "/version")) { return }
+        local columns = Columns(self.client.utf8, self.docs, self.system)
+        self.findings.take(&c.path, filesOf(m, &columns))
+    }
+
+    fn takeRows(self, q: *Question, m: *Message) {
+        if q.dropped {
+            self.client.refuse(&q.reply, REQUEST_CANCELLED, "cancelled")
+            return
+        }
+        local problem = m.string("/error/message")
+        if problem.length() != 0 {
+            self.client.log(&format("xlc: {}", &problem))
+            self.client.reply(&q.reply, &nothing(q.what))
+            return
+        }
+        if m.raw("/cancelled").equals("true") || !self.isCurrent(&q.path, q.version) {
+            self.client.refuse(&q.reply, CONTENT_MODIFIED, "the text changed")
+            return
+        }
+        self.client.reply(&q.reply, &self.result(q, &elements(m, "/rows")))
+    }
+
+    fn result(self, q: *Question, rows: *Vec<Message>) -> String {
+        switch q.what {
+            case Wanted.Hover { return hover(rows) }
+            case Wanted.Definition { return locations(rows, &Columns(self.client.utf8, self.docs, self.system)) }
+            case Wanted.Completion {
+                switch self.docs.find(&q.path) {
+                    case Option.Some(doc) { return completions(rows, &Spot { source: &doc.text, at: q.at, line: q.line, character: q.character }) }
+                    case Option.None { return nothing(q.what) }
+                }
+            }
+        }
+    }
+
+    fn isCurrent(self, path: *String, version: i64) -> bool {
+        switch self.docs.find(path) {
+            case Option.Some(doc) { return doc.version == version }
+            case Option.None { return false }
+        }
+    }
+}
+
+/// The result of a request there is no answer to.
+export fn nothing(what: Wanted) -> String { return String(what == Wanted.Hover ? "null" : "[]") }
+
+#if test
+/// A project in `/p` with a client, over a fake system.
+class Bench {
+    system: FakeSystem
+    client: Client
+    docs: Documents
+    findings: *Findings
+    compilers: Compilers
+    project: *Project
+
+    fn init(self) {
+        self.system = FakeSystem()
+        self.client = Client(true)
+        self.docs = Documents()
+        self.system.put("/p/xlang.toml", "one")
+        self.system.put("/x/xlc", "built")
+        self.findings = new Findings(&self.client, &self.docs)
+        self.project = new Project(String("/p"), self.system, &self.client, &self.docs, self.findings, &self.compilers)
+    }
+    fn drop(self) {
+        delete self.project
+        delete self.findings
+    }
+
+    fn open(self, path: str, version: i64, text: str) {
+        local p = String(path)
+        self.docs.put(&format("file://{}", path), &p, version, String(text))
+        self.project.add(&p)
+        self.project.edited(&p, Edit.Opened)
+    }
+    fn change(self, path: str, version: i64, text: str) {
+        local p = String(path)
+        self.docs.put(&String(), &p, version, String(text))
+        self.project.edited(&p, Edit.Changed)
+    }
+    fn output(self, id: u32, text: str) { self.project.event(&Event.Output(id, String(text))) }
+    fn end(self, id: u32, code: i32, errors: str) {
+        self.project.event(&Event.Ended(id, Ending { success: code == 0, code: code, errors: String(errors) }))
+    }
+    fn pass(self, time: i64) {
+        self.system.time += time
+        self.project.tick()
+    }
+
+    /// Answers `xl env` and `xlc --help` as processes `id` and the one after it.
+    fn setUp(self, id: u32) {
+        self.output(id, "{\"project\":\"/p\",\"xlc\":\"/x/xlc\",\"modules\":[{\"name\":\"near\",\"dir\":\"/near/src\"}],\"arguments\":[\"-M\",\"std=/s\"],\"problem\":null}")
+        self.end(id, 0, "")
+        self.output(id + 1, "  --serve   Stay")
+        self.end(id + 1, 0, "")
+    }
+    /// Opens `/p/a.xl` and lets the compiler start, as process 3.
+    fn start(self) {
+        self.open("/p/a.xl", 1, "one")
+        self.setUp(1)
+        self.system.taken(3)
+    }
+    fn sent(self) -> *String { return self.client.sent.last() }
+}
+
+@test fn theFirstFileStartsTheCompiler() {
+    local b = Bench()
+    b.open("/p/a.xl", 1, "one")
+    b.project.ask(&String("9"), Wanted.Hover, &String("/p/a.xl"), 0, 1)
+    b.setUp(1)
+    assert!(b.system.count() == 3)
+    local launch = &b.system.process(3).launch
+    assert!(launch.program.equals("/x/xlc") && launch.dir.equals("/p") && launch.fed && launch.args.last().equals("--serve"))
+    // The texts go first, then the check, then what waited.
+    assert!(b.system.taken(3).equals("{\"request\":\"open\",\"path\":\"/p/a.xl\",\"version\":1,\"text\":\"one\"}\n{\"id\":1,\"request\":\"check\",\"path\":\"/p/a.xl\"}\n{\"id\":2,\"request\":\"symbol\",\"path\":\"/p/a.xl\",\"line\":1,\"column\":2}\n"))
+}
+
+@test fn aChangeIsSentAtOnceAndCheckedWhenTypingStops() {
+    local b = Bench()
+    b.start()
+    b.change("/p/a.xl", 2, "two")
+    b.pass(QUIET - 1)
+    assert!(b.system.taken(3).equals("{\"request\":\"change\",\"path\":\"/p/a.xl\",\"version\":2,\"text\":\"two\"}\n"))
+    assert!(b.project.nextAt() == b.system.time + 1)
+    b.pass(1)
+    assert!(b.system.taken(3).equals("{\"id\":2,\"request\":\"check\",\"path\":\"/p/a.xl\"}\n"))
+}
+
+@test fn anAnswerAboutAnOlderTextIsDropped() {
+    local b = Bench()
+    b.start()
+    b.change("/p/a.xl", 2, "two")
+    b.output(3, "{\"id\":1,\"path\":\"/p/a.xl\",\"version\":1,\"files\":[{\"path\":\"/p/a.xl\",\"version\":1,\"diagnostics\":[]}]}\n")
+    assert!(b.client.sent.isEmpty())
+    b.pass(QUIET)
+    b.output(3, "{\"id\":2,\"path\":\"/p/a.xl\",\"version\":2,\"files\":[{\"path\":\"/p/a.xl\",\"version\":2,\"diagnostics\":[]}]}\n")
+    assert!(b.client.sent.length() == 1 && b.sent().contains("\"version\":2,\"diagnostics\":[]"))
+}
+
+@test fn theFilesThatMayImportAChangedOneAreCheckedLater() {
+    local b = Bench()
+    b.start()
+    b.open("/p/b.xl", 1, "b")
+    b.project.tick()
+    b.system.taken(3)
+    b.change("/p/b.xl", 2, "bb")
+    b.pass(QUIET)
+    assert!(!b.system.taken(3).contains("a.xl"))
+    b.pass(OTHERS_QUIET)
+    assert!(b.system.taken(3).contains("\"request\":\"check\",\"path\":\"/p/a.xl\""))
+    // A file of a package that is edited with the project counts too, any other does not.
+    b.change("/near/src/n.xl", 1, "n")
+    b.change("/far/f.xl", 1, "f")
+    local sent = b.system.taken(3)
+    assert!(sent.contains("/near/src/n.xl") && !sent.contains("/far"))
+}
+
+@test fn aQuestionIsAnsweredUnderTheIdOfTheClient() {
+    local b = Bench()
+    b.start()
+    b.project.ask(&String("\"q\""), Wanted.Hover, &String("/p/a.xl"), 0, 0)
+    b.output(3, "{\"id\":2,\"path\":\"/p/a.xl\",\"version\":1,\"rows\":[]}\n")
+    assert!(b.sent().equals("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"result\":null}"))
+    b.project.ask(&String("8"), Wanted.Definition, &String("/p/a.xl"), 0, 0)
+    b.change("/p/a.xl", 2, "two")
+    b.output(3, "{\"id\":3,\"path\":\"/p/a.xl\",\"version\":1,\"cancelled\":true}\n")
+    assert!(b.sent().contains("\"id\":8,\"error\":{\"code\":-32801"))
+}
+
+@test fn aCancelledRequestReachesTheCompiler() {
+    local b = Bench()
+    b.start()
+    b.project.ask(&String("7"), Wanted.Completion, &String("/p/a.xl"), 0, 0)
+    b.system.taken(3)
+    assert!(!b.project.cancel(&String("6")) && b.project.cancel(&String("7")))
+    assert!(b.system.taken(3).equals("{\"request\":\"cancel\",\"cancels\":2}\n"))
+    b.output(3, "{\"id\":2,\"path\":\"/p/a.xl\",\"version\":1,\"rows\":[]}\n")
+    assert!(b.sent().contains("\"id\":7,\"error\":{\"code\":-32800"))
+}
+
+@test fn aCrashedCompilerStartsAgainAfterGrowingPauses() {
+    local b = Bench()
+    b.start()
+    b.project.ask(&String("7"), Wanted.Completion, &String("/p/a.xl"), 0, 0)
+    b.end(3, -1, "")
+    assert!(b.sent().equals("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[]}"))
+    b.pass(RESTART_PAUSE - 1)
+    assert!(b.system.count() == 3)
+    b.pass(1)
+    assert!(b.system.count() == 4 && b.system.taken(4).contains("\"text\":\"one\""))
+    b.end(4, -1, "")
+    b.pass(RESTART_PAUSE)
+    assert!(b.system.count() == 4)
+    b.pass(RESTART_PAUSE)
+    assert!(b.system.count() == 5)
+}
+
+/// How many messages the user got.
+fn shownTo(client: *Client) -> usize {
+    local n: usize = 0
+    for m in client.sent { if m.contains("window/showMessage") { n++ } }
+    return n
+}
+
+@test fn aCompilerThatEndsAllTheTimeIsLeftAlone() {
+    local b = Bench()
+    b.start()
+    for i in 0..CRASH_LIMIT {
+        b.end(3 + i as u32, -1, "")
+        b.pass(HEALTHY_LIFE / 4)
+    }
+    local started = b.system.count()
+    assert!(started == 2 + CRASH_LIMIT as usize && b.project.nextAt() == NEVER && shownTo(&b.client) == 1)
+    // A new text gets one try, and the user no second message.
+    b.change("/p/a.xl", 2, "two")
+    b.pass(OTHERS_QUIET)
+    assert!(b.system.count() == started + 1)
+    b.end(started as u32 + 1, -1, "")
+    b.pass(HEALTHY_LIFE)
+    assert!(b.system.count() == started + 1 && shownTo(&b.client) == 1)
+}
+
+@test fn aLongLifeForgivesTheCrashes() {
+    local b = Bench()
+    b.start()
+    for i in 0..2 * CRASH_LIMIT {
+        b.pass(HEALTHY_LIFE)
+        b.end(3 + i as u32, -1, "")
+        b.pass(RESTART_PAUSE)
+    }
+    assert!(shownTo(&b.client) == 0 && b.system.count() == 3 + 2 * CRASH_LIMIT as usize)
+}
+
+@test fn anOlderCompilerIsNamedOnce() {
+    local b = Bench()
+    b.open("/p/a.xl", 1, "one")
+    b.output(1, "{\"xlc\":\"/x/xlc\",\"arguments\":[],\"problem\":null}")
+    b.end(1, 0, "")
+    b.output(2, "  --query KIND")
+    b.end(2, 0, "")
+    b.change("/p/a.xl", 2, "two")
+    b.pass(OTHERS_QUIET)
+    assert!(b.system.count() == 2 && shownTo(&b.client) == 1)
+    b.project.ask(&String("7"), Wanted.Hover, &String("/p/a.xl"), 0, 0)
+    assert!(b.sent().contains("\"id\":7,\"result\":null"))
+    // The compiler is replaced, and the project works.
+    b.system.put("/x/xlc", "new")
+    b.project.watch()
+    b.setUp(3)
+    assert!(b.system.count() == 5 && b.system.taken(5).contains("\"request\":\"check\""))
+}
+
+@test fn optionsTheCompilerRefusesAreNotTriedAgain() {
+    local b = Bench()
+    b.start()
+    b.end(3, 2, "error: --serve does not take `-o`\n")
+    b.pass(HEALTHY_LIFE)
+    assert!(b.system.count() == 3 && b.sent().contains("does not take `-o`") && shownTo(&b.client) == 1)
+}
+
+@test fn aChangedConfigurationStartsTheCompilerAgain() {
+    local b = Bench()
+    b.start()
+    b.project.watch()
+    assert!(b.system.count() == 3)
+    // Another text with the same options keeps the process.
+    b.system.put("/p/xlang.toml", "two")
+    b.project.watch()
+    b.output(4, "{\"project\":\"/p\",\"xlc\":\"/x/xlc\",\"modules\":[{\"name\":\"near\",\"dir\":\"/near/src\"}],\"arguments\":[\"-M\",\"std=/s\"],\"problem\":null}")
+    b.end(4, 0, "")
+    assert!(b.system.count() == 4 && !b.system.process(3).dismissed)
+    b.system.put("/p/xlang.lock", "new")
+    b.project.watch()
+    b.output(5, "{\"project\":\"/p\",\"xlc\":\"/x/xlc\",\"modules\":[],\"arguments\":[\"-M\",\"std=/other\"],\"problem\":null}")
+    b.end(5, 0, "")
+    assert!(b.system.process(3).dismissed && b.system.taken(3).equals("{\"id\":\"end\",\"request\":\"shutdown\"}\n"))
+    assert!(b.system.count() == 6 && b.system.process(6).launch.args.contains(&String("std=/other")) && b.system.taken(6).contains("\"open\""))
+}
+
+@test fn theSetupIsAskedForWithAFileOnDisk() {
+    local alone = Bench()
+    alone.open("/p/new.xl", 1, "")
+    assert!(alone.system.process(1).launch.args.last().equals("/p/new.xl"))
+    local b = Bench()
+    b.system.put("/p/src/main.xl", "x")
+    b.open("/p/new.xl", 1, "")
+    assert!(b.system.process(1).launch.args.last().equals("/p/src/main.xl"))
+}
+#endif

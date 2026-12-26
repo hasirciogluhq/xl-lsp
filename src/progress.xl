@@ -1,0 +1,115 @@
+// progress: the work of `xlc --serve` that nobody asked for, shown by the client as work done progress.
+//
+// The compiler makes the units of the stdlib and the packages between its answers and tells of it with events. A
+// request interrupts it, and its events go on afterwards, so one progress lasts until the event that ends it.
+// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workDoneProgress
+from "std" import String, format
+from "github.com/hasirciogluhq/xl-jsonrpc" import Message, quote
+from "client" import Client
+#if test
+from "std" import assert
+#endif
+
+enum Shown: u8 {
+    No
+    Asked       // the client was asked for a place to show it
+    Yes
+    Refused     // the client has none
+}
+
+export class Progress {
+    client: *Client     ///< lent
+    state: Shown
+    token: String       ///< raw JSON
+    message: String     ///< of the last event
+    percent: String     ///< of the last event that had one, raw JSON
+
+    fn init(self, client: *Client) {
+        self.client = client
+        self.state = Shown.No
+    }
+
+    /// Takes a `progress` event of the compiler.
+    fn event(self, e: *Message) {
+        if !self.client.progress { return }
+        local package = e.string("/package")
+        local units = e.string("/stage").equals("units")
+        if units && package.length() == 0 {
+            self.end(&format("{} of {} packages are ready", &e.raw("/done"), &e.raw("/total")))
+            return
+        }
+        self.message = units ? format("{} ({} of {} ready)", &package, &e.raw("/done"), &e.raw("/total"))
+            : format("{}: {} pieces", &package, &e.raw("/done"))
+        local percent = e.raw("/percent")
+        if percent.length() != 0 { self.percent = percent.clone() }
+        switch self.state {
+            case Shown.No {
+                self.state = Shown.Asked
+                self.token = self.client.token()
+                self.client.ask(&self.token, "window/workDoneProgress/create", &format("{{\"token\":{}}}", &self.token))
+            }
+            case Shown.Yes { self.report("report", "", &percent) }
+            case Shown.Asked, Shown.Refused { }
+        }
+    }
+
+    /// Takes the answer of the client to the request `id`, which may be another's.
+    fn answered(self, id: *String, accepted: bool) {
+        if self.state != Shown.Asked || !self.token.equals(id) { return }
+        self.state = accepted ? Shown.Yes : Shown.Refused
+        if accepted { self.report("begin", "\"title\":\"xlc: compiling packages\",\"cancellable\":false,", &self.percent) }
+    }
+
+    /// The work is over, or its process is gone.
+    fn end(self, message: *String) {
+        if self.state == Shown.Yes {
+            self.message = message.clone()
+            self.report("end", "", &String())
+        }
+        self.state = Shown.No
+        self.percent = String()
+    }
+
+    /// `members` go first, raw; `percent` is raw too, empty for none.
+    fn report(self, kind: str, members: str, percent: *String) {
+        local percentage = String()
+        if percent.length() != 0 { percentage = format(",\"percentage\":{}", percent) }
+        self.client.notify("$/progress", &format("{{\"token\":{},\"value\":{{\"kind\":\"{}\",{}\"message\":{}{}}}}}",
+            &self.token, kind, members, &quote(self.message.asStr()), &percentage))
+    }
+}
+
+#if test
+fn sentBy(progress: *Progress, event: str) -> String {
+    local before = progress.client.sent.length()
+    progress.event(&Message(String(event)))
+    return progress.client.sent.length() > before ? progress.client.sent.last().clone() : String()
+}
+const FIRST: str = "{\"event\":\"progress\",\"stage\":\"units\",\"done\":1,\"total\":4,\"percent\":25,\"package\":\"std\"}"
+const PIECE: str = "{\"event\":\"progress\",\"stage\":\"unit\",\"package\":\"std\",\"done\":412}"
+const LAST: str = "{\"event\":\"progress\",\"stage\":\"units\",\"done\":4,\"total\":4,\"percent\":100}"
+
+@test fn aFillingIsOneProgress() {
+    local client = Client(true)
+    client.progress = true
+    local progress = Progress(&client)
+    assert!(sentBy(&progress, FIRST).contains("\"id\":\"xl-lsp/1\",\"method\":\"window/workDoneProgress/create\",\"params\":{\"token\":\"xl-lsp/1\"}"))
+    assert!(sentBy(&progress, PIECE).length() == 0)
+    progress.answered(&String("\"xl-lsp/1\""), true)
+    assert!(client.sent.last().contains("\"kind\":\"begin\",\"title\":\"xlc: compiling packages\",\"cancellable\":false,\"message\":\"std: 412 pieces\",\"percentage\":25"))
+    // An event without a percentage sends none.
+    assert!(sentBy(&progress, PIECE).endsWith("\"value\":{\"kind\":\"report\",\"message\":\"std: 412 pieces\"}}}"))
+    assert!(sentBy(&progress, LAST).endsWith("\"value\":{\"kind\":\"end\",\"message\":\"4 of 4 packages are ready\"}}}"))
+    assert!(sentBy(&progress, LAST).length() == 0)
+}
+
+@test fn aClientWithoutProgressSeesNone() {
+    local client = Client(true)
+    local progress = Progress(&client)
+    assert!(sentBy(&progress, FIRST).length() == 0)
+    client.progress = true
+    sentBy(&progress, FIRST)
+    progress.answered(&String("\"xl-lsp/1\""), false)
+    assert!(sentBy(&progress, PIECE).length() == 0)
+}
+#endif

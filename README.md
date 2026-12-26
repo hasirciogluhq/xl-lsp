@@ -6,31 +6,45 @@ programming language with a self-hosted native compiler — written *in xlang
 itself*.
 
 The server speaks LSP 3.17 over stdio (`Content-Length` framed JSON-RPC 2.0).
-The compiler (`xlc`) is the authority for language semantics: the server runs
-it and never reimplements the type system.
+The compiler (`xlc`) is the authority for language semantics: the server asks
+one that stays in memory, `xlc --serve`
+([docs/serve.md](https://github.com/hasirciogluhq/xlc/blob/main/docs/serve.md)),
+and never reimplements the type system.
 
 ## Features
 
 | Feature | How |
 | --- | --- |
-| Diagnostics while typing | On open, change and save: `xlc <file> --check --diag-format json --context 0` over the open text (`--overlay`), with the flags `xl env --json <file>` gives for that file (stdlib, packages, features). Errors in imported files are published for those files. The `detail`, `reason` and `fix` text of a diagnostic is part of its message. |
-| Hover | The declaration, its type and its doc comment (`xlc --query symbol`). |
-| Go to definition | Names, members, methods, overloads, imports and modules, in the program, its packages and the stdlib (`xlc --query symbol`). |
-| Completion | Members after `.`, names in scope, types, fields of a struct literal, enum members, names of an import; also in unfinished code (`xlc --query complete`). |
+| Diagnostics while typing | On open, change and save (`check`). Errors in imported files are published for those files, and taken back when they are gone. The `detail`, `reason` and `fix` text of a diagnostic is part of its message. |
+| Hover | The declaration, its type and its doc comment (`symbol`). |
+| Go to definition | Names, members, methods, overloads, imports and modules, in the program, its packages and the stdlib (`symbol`). |
+| Completion | Members after `.`, names in scope, types, fields of a struct literal, enum members, macros, attributes and their parameters, names of an import; also in unfinished code (`complete`). |
+| Progress | While the compiler prepares the stdlib and the packages, for a client with `window.workDoneProgress`. |
 | Formatting | `xl fmt --stdin` over the open text, in the file's directory (so `[fmt]` of `xlang.toml` applies). |
+| Cancelling | `$/cancelRequest` reaches the compiler. |
 | Text sync | Full document sync (`openClose`, `change: 1`, `save`). |
 | Position encoding | `utf-8` when the client offers it (LSP 3.17 `general.positionEncodings`), else UTF-16 (VS Code). The compiler counts bytes; the server converts both ways. |
 
-Every feature reads the **open text** of the file it is about and the other
-files from disk. Hover, definition and completion need an `xlc` with `--query`
-([docs/query.md](https://github.com/hasirciogluhq/xlc/blob/main/docs/query.md),
-v1.0.0-rc.19); with an older one they answer nothing, and diagnostics come from
-the file on disk when it is opened or saved.
+Everything but formatting needs an `xlc` with `--serve`, which is **newer than
+v1.0.0-rc.22**. With an older one the server says so once, and only formatting
+works.
 
-A changed file is checked once the client is quiet for 200 ms. The check runs
-beside the requests, and the next change stops it, so typing does not wait for
-the compiler. An error in another file that is open is left to the check of
-that file; it is refreshed when that file changes or is saved.
+## The compiler process
+
+- Each project, the directory of the nearest `xlang.toml`, has one
+  `xlc --serve`. It starts with the first open file of the project and ends
+  with the last one, or with the server. The files outside a project share one.
+- Every request reads the open text of all files, also in a package with a
+  `path` that the project uses, and the other files from disk.
+- The options are those of `xl build` (`xl env --json <file>`), so a build and
+  the editor share the compiled packages. When `xlang.toml`, `xlang.lock`,
+  `xlang.local.toml`, the `toolchain.toml` of `$XLANG_HOME` or the compiler
+  changes, they are looked up again, and the process starts anew if they differ.
+- A changed file is checked once the client is quiet for 100 ms, the other open
+  files of its project after a second. An answer about an older text is dropped.
+- A process that ends by itself is started again with the open texts, after a
+  pause that doubles from 250 ms. After five ends in a row the user is told, and
+  the next change of a file tries again.
 
 Not implemented yet: references, rename, code actions, signature help.
 
@@ -65,14 +79,23 @@ vim.lsp.enable('xl_lsp')
 | `xlang.toml` | Package manifest: `[package] root = "src"` |
 | `src/index.xl` | Library entry: re-exports the modules below |
 | `src/main.xl` | Binary entry (`@entry`): the `xl-lsp` executable |
-| `src/server.xl` | The lifecycle and the text document requests |
-| `src/toolchain.xl` | `xl env --json`, `xlc --check`, `xlc --query`, `xl fmt --stdin` |
+| `src/server.xl` | The lifecycle, the text document requests and the message loop |
+| `src/client.xl` | What the server writes to the client |
+| `src/documents.xl` | The open files and their texts |
+| `src/project.xl` | One project: its `xlc --serve`, checks, questions and restarts |
+| `src/system.xl` | `System`: processes, files, environment and clock as the server sees them, with a fake for tests |
+| `src/children.xl` | The real `System`: processes beside the message loop |
+| `src/serve.xl` | The lines of `xlc --serve` |
+| `src/toolchain.xl` | The options of a project (`xl env --json`) and the command lines |
+| `src/findings.xl` | Which diagnostics are shown for which file |
 | `src/diagnostics.xl` | xlc JSON diagnostics to LSP diagnostics |
-| `src/semantic.xl` | `xlc --query` rows to hovers, locations and completion items |
+| `src/progress.xl` | Progress events to work done progress |
+| `src/semantic.xl` | Rows of the compiler to hovers, locations and completion items |
 | `src/positions.xl` | Byte columns to UTF-16 columns and back |
 | `src/uri.xl` | `file:` URIs to paths and back |
-| `test/unit/` | Unit suites (`*.test.xl`, `std/testing`) |
-| `test/e2e/` | End-to-end programs (`*.test.xl`) that run the real compiler |
+| `src/take.xl` | Moves a value out of a field |
+| `test/unit/` | The package over its public entry (`*.test.xl`, `std/testing`); the tests of a function stand below it in `src/` |
+| `test/e2e/` | End-to-end programs (`*.test.xl`) that run the real compiler; `editor.xl` is their LSP client |
 
 ## Dependencies
 
@@ -95,11 +118,13 @@ every target from one host
 
 ```bash
 xl pkg install
-xl test              # everything
-xl test test/unit    # the unit suites only
+xl test                       # everything
+xl test --test src/main.xl    # the tests in the sources only
 ```
 
-The end-to-end tests run the compiler and the `xl` on `PATH`.
+The end-to-end tests run the `xl` on `PATH` (or `$XL`) and its compiler (or
+`$XLC` with `$XLANG_STD`), with an `XLANG_HOME` of their own. With a compiler
+that has no `--serve` they say so and check only what is left.
 
 ## Releases
 

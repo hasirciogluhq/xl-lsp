@@ -1,0 +1,114 @@
+// system: what the server needs from outside itself: processes, files, the environment and the clock.
+//
+// `System` is the seam between the LSP side and the compiler: children.xl is the real one, `FakeSystem`
+// the one of the tests. Nothing in it waits for a process: what a process writes and how it ends arrive
+// as events.
+from "std" import String, Vec, Option
+
+/// A program to start.
+export struct Launch {
+    program: String
+    args: Vec<String>
+    dir: String     ///< its working directory
+    fed: bool       ///< it gets input (`write`); else its input is empty
+}
+
+/// How a process ended.
+export struct Ending {
+    success: bool   ///< by itself, with the exit code 0
+    code: i32       ///< -1 when a signal ended it
+    errors: String  ///< the end of what it wrote to stderr
+}
+
+/// Something a process did, with the id `start` gave it.
+export enum Event {
+    /// Bytes of its stdout.
+    Output(u32, String)
+    /// The last event of a process.
+    Ended(u32, Ending)
+}
+
+export interface System {
+    /// Starts a program and returns its id, which is never 0 and never used again; None when it cannot start.
+    fn start(self, launch: *Launch) -> Option<u32>
+    /// Gives `text` to the input of a process. Returns at once.
+    fn write(self, id: u32, text: String)
+    /// Closes the input once everything given to `write` is out.
+    fn endInput(self, id: u32)
+    /// Nobody waits for the process any more: its input ends, no event of it follows, and it is killed when it
+    /// does not end soon.
+    fn dismiss(self, id: u32)
+    /// Changes when the file does; empty when there is none.
+    fn stamp(self, path: *String) -> String
+    /// The text of a file, empty when it cannot be read.
+    fn read(self, path: *String) -> String
+    fn variable(self, name: str) -> Option<String>
+    /// Milliseconds of a clock that only goes on.
+    fn now(self) -> i64
+}
+
+#if test
+/// A process a test started.
+export class FakeProcess {
+    launch: Launch
+    input: String
+    inputEnded: bool
+    dismissed: bool
+}
+
+/// Records what is asked of it. Ids count from 1; a test makes the events itself.
+export class FakeSystem {
+    processes: Vec<FakeProcess>
+    paths: Vec<String>
+    texts: Vec<String>
+    refused: String     ///< a program that cannot start
+    time: i64
+
+    fn init(self) { self.time = 1000 }
+
+    fn put(self, path: str, text: str) {
+        for p, i in self.paths {
+            if p.equals(path) {
+                *self.texts.get(i) = String(text)
+                return
+            }
+        }
+        self.paths.push(String(path))
+        self.texts.push(String(text))
+    }
+
+    fn process(self, id: u32) -> *FakeProcess { return self.processes.get(id as usize - 1) }
+
+    fn count(self) -> usize { return self.processes.length() }
+
+    /// What was written to the process since the last call.
+    fn taken(self, id: u32) -> String {
+        local p = self.process(id)
+        local text = p.input.clone()
+        p.input.clear()
+        return text
+    }
+}
+
+impl System for FakeSystem {
+    fn start(self, launch: *Launch) -> Option<u32> {
+        if self.refused.length() != 0 && launch.program.equals(&self.refused) { return Option.None }
+        local p = FakeProcess()
+        p.launch = Launch { program: launch.program.clone(), args: launch.args.clone(), dir: launch.dir.clone(), fed: launch.fed }
+        self.processes.push(p)
+        return Option.Some(self.processes.length() as u32)
+    }
+    fn write(self, id: u32, text: String) { self.process(id).input.append(&text) }
+    fn endInput(self, id: u32) { self.process(id).inputEnded = true }
+    fn dismiss(self, id: u32) { self.process(id).dismissed = true }
+    fn stamp(self, path: *String) -> String { return self.read(path) }
+    fn read(self, path: *String) -> String {
+        for p, i in self.paths { if p.equals(path) { return self.texts.get(i).clone() } }
+        return String()
+    }
+    fn variable(self, name: str) -> Option<String> {
+        return name == "XLANG_HOME" ? Option.Some(String("/home")) : Option.None
+    }
+    fn now(self) -> i64 { return self.time }
+}
+#endif

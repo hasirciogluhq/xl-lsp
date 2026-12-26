@@ -1,157 +1,172 @@
-// toolchain: finding and running the compiler for a file.
+// toolchain: which compiler and options a project has, and the command lines of the programs the server starts.
 //
-// The `xl` tool owns toolchain resolution (toolchain.toml, xlang.toml, xlang.lock, xlang.local.toml):
-// `xl env --json <file>` prints the compiler (`xlc`) and its `arguments` for that file, or a
-// `problem`. The server asks it and never repeats that logic. Without a usable `xl`, the fallback
-// is `$XLC` (else `xlc` on PATH) with the stdlib of `$XLANG_STD` when it is set.
-// `$XL` names the `xl` executable (default: `xl` on PATH).
-from "std" import String, Vec, Option, Stream, jsonPointerGet, jsonMembers, jsonText, format
-from "std/os/process" import Command, Stdio
-from "std/os/env" import get
-from "std/sys" import sysPollIn
-#if os == "windows"
-from "std/sys" import sysStdHandle
-#endif
+// The `xl` tool owns toolchain resolution (toolchain.toml, xlang.toml, xlang.lock, xlang.local.toml): `xl env --json
+// <file>` prints the compiler, its arguments, the module roots and the cache directories, or a `problem`. The server
+// asks it and never repeats that logic. Without a usable `xl`, the fallback is `$XLC` (else `xlc` on PATH) with the
+// stdlib of `$XLANG_STD` when it is set. `$XL` names the `xl` executable (default: `xl` on PATH).
+//
+// Nothing here runs a program: project.xl starts them and hands in what they wrote.
+from "std" import String, Vec, Option, jsonValid, split, format, assert
 from "github.com/hasirciogluhq/xl-jsonrpc" import Message
-
-/// How to check one file: the compiler, its arguments (without the file), and why the `xl` way
-/// failed, if it did.
-export class Checker {
-    xlc: String
-    args: Vec<String>
-    problem: String
-    fromDisk: bool ///< the compiler has no `--overlay`: it checks the file on disk only
-}
-
-/// The checker of the file `path` (absolute).
-export fn checker(path: *String) -> Checker {
-    local c = Checker()
-    local xl = Command(variable("XL", "xl"))
-    xl.arg(String("env"))
-    xl.arg(String("--json"))
-    xl.arg(path.clone())
-    xl.cwd(dirOf(path))
-    if xl.output().isNone() && xl.outText.startsWith("{") {
-        local env = Message(xl.outText.clone())
-        local problem = env.string("/problem")
-        if problem.length() == 0 {
-            c.xlc = env.string("/xlc")
-            local out = &env.text
-            local at = jsonPointerGet(out, &String("/arguments"))
-            for m in jsonMembers(out, at.at) { c.args.push(jsonText(out, m.at, m.end)) }
-            return c
-        }
-        c.problem = problem
-    } else {
-        c.problem = String("`xl env --json` did not run; set XL, or XLC and XLANG_STD")
-    }
-    c.xlc = variable("XLC", "xlc")
-    local std = variable("XLANG_STD", "")
-    if std.length() != 0 {
-        c.args.push(String("-M"))
-        c.args.push(format("std={}", &std))
-        c.args.push(String("--import"))
-        c.args.push(String("std"))
-        c.args.push(String("-DfeatureDefaultAllocator=true"))
-    }
-    return c
-}
-
-/// Starts `xlc <path> <args> --check --diag-format json --context 0` in the file's directory, with
-/// `source` as the text of the file (nil: the file on disk). Its stderr is piped: one JSON diagnostic
-/// per line. The caller deletes the command; nil when it cannot start.
-export fn startCheck(c: *Checker, path: *String, source: *String) -> *Command {
-    local cmd = new Command(c.xlc.clone())
-    cmd.arg(path.clone())
-    for a in c.args { cmd.arg(a.clone()) }
-    for a in ["--check", "--diag-format", "json", "--context", "0"] { cmd.arg(String(*a)) }
-    if source != nil {
-        cmd.arg(String("--overlay"))
-        cmd.arg(format("{}=-", path))
-    }
-    cmd.cwd(dirOf(path))
-    cmd.stdin(source != nil ? Stdio.Piped : Stdio.Null)
-    cmd.stdout(Stdio.Null)
-    cmd.stderr(Stdio.Piped)
-    if cmd.start().isSome() {
-        delete cmd
-        return nil
-    }
-    if source != nil { cmd.inPipe.write(source) }
-    cmd.inPipe.close()
-    return cmd
-}
-
-/// What `waitInput` saw.
-export enum Ready: i32 {
-    Timeout,
-    Input,
-    Child
-}
-
-/// Waits until the server's `input` or the stderr of `child` can be read, at most `timeoutMs`
-/// (negative: for ever). Either may be nil. When both can be read, the input comes first.
-export fn waitInput(input: *Stream, child: *Command, timeoutMs: i32) -> Ready {
-    local fds: [i32; 2] = [0; 2]
-    local n: usize = 0
-    if input != nil {
-        fds[n] = input.fd
-#if os == "windows"
-        // The wait takes kernel handles; 0 is only this library's name for standard input.
-        if input.fd == 0 { fds[n] = sysStdHandle(0) as i32 }
+from "serve" import elements
+from "system" import System, Launch
+#if test
+from "system" import FakeSystem
 #endif
-        n++
-    }
-    if child != nil {
-        fds[n] = child.errPipe.fd
-        n++
-    }
-    if n == 0 { return Ready.Timeout }
-    local ready = sysPollIn(&fds[0], n, timeoutMs)
-    if ready == -1 { return Ready.Timeout }
-    // An error counts as readable: the read that follows reports it.
-    return input != nil && ready <= 0 ? Ready.Input : Ready.Child
+
+/// A directory imports resolve in: `import "<name>"` is `dir`.
+export struct Root {
+    name: String
+    dir: String
 }
 
-/// Runs `xlc <path> <args> --query <kind> --at LINE:COLUMN` in the file's directory, with `source` as
-/// the text of the file, and returns its stdout (one JSON object per line, semantic.xl). `kind` is
-/// `symbol` or `complete`; `line` and `column` start at 1, the column counts bytes. Empty when the
-/// compiler fails: one older than the option refuses it.
-export fn query(c: *Checker, path: *String, source: *String, kind: str, line: u64, column: u64) -> String {
-    local cmd = Command(c.xlc.clone())
-    cmd.arg(path.clone())
-    for a in c.args { cmd.arg(a.clone()) }
-    cmd.arg(String("--overlay"))
-    cmd.arg(format("{}=-", path))
-    cmd.arg(String("--query"))
-    cmd.arg(String(kind))
-    cmd.arg(String("--at"))
-    cmd.arg(format("{}:{}", line, column))
-    cmd.cwd(dirOf(path))
-    cmd.stdin(Stdio.Piped)
-    cmd.stdout(Stdio.Piped)
-    cmd.stderr(Stdio.Null)
-    if cmd.start().isSome() { return String() }
-    cmd.inPipe.write(source)
-    local status = cmd.collect()
-    return status.success ? cmd.outText.clone() : String()
+/// How the compiler of a project is run.
+export class Setup {
+    xlc: String             ///< empty when there is none
+    args: Vec<String>       ///< the module roots, features and flags of a build
+    shared: String          ///< the cache of the packages that a build uses; empty when `xl` does not say
+    own: Vec<Root>          ///< the roots whose files are edited with the program
+    problem: String         ///< why a build could not start, empty when it can
+
+    fn sameAs(self, other: *Setup) -> bool {
+        if !self.xlc.equals(&other.xlc) { return false }
+        local mine = self.serveArgs()
+        local theirs = other.serveArgs()
+        if mine.length() != theirs.length() { return false }
+        for a, i in mine { if !a.equals(theirs.get(i)) { return false } }
+        return true
+    }
+
+    /// The options of `xlc --serve`: those of `xl build` that decide which program is compiled and which units it shares
+    /// (xlang src/build/cache.xl). `--cache-dir` is left out: a check writes no objects.
+    fn serveArgs(self) -> Vec<String> {
+        local out = self.args.clone()
+        if self.shared.length() != 0 {
+            out.push(String("--shared-cache-dir"))
+            out.push(self.shared.clone())
+        }
+        for root in self.own {
+            out.push(String("--own-root"))
+            out.push(root.name.clone())
+        }
+        out.push(String("--serve"))
+        return out
+    }
 }
 
-/// `text` formatted by `xl fmt --stdin` in the file's directory (so its xlang.toml `[fmt]` applies);
-/// None when the formatter fails (a syntax error, no `xl`).
-export fn formatText(path: *String, source: *String) -> Option<String> {
-    local cmd = Command(variable("XL", "xl"))
-    cmd.arg(String("fmt"))
-    cmd.arg(String("--stdin"))
-    cmd.cwd(dirOf(path))
-    cmd.stdin(Stdio.Piped)
-    cmd.stdout(Stdio.Piped)
-    cmd.stderr(Stdio.Null)
-    if cmd.start().isSome() { return Option.None }
-    cmd.inPipe.write(source)
-    local status = cmd.collect()
-    if !status.success { return Option.None }
-    return Option.Some(cmd.outText.clone())
+/// `xl env --json <path>`.
+export fn environmentLaunch(system: System, path: *String) -> Launch {
+    local args = split("env --json", " ")
+    args.push(path.clone())
+    return Launch { program: xlOf(system), args: args, dir: dirOf(path), fed: false }
+}
+
+fn xlOf(system: System) -> String { return system.variable("XL").unwrapOr(String("xl")) }
+
+/// `xlc --help`, whose text says what the compiler can do; a compiler built from a checkout has the version of the last
+/// release.
+export fn helpLaunch(xlc: *String) -> Launch {
+    return Launch { program: xlc.clone(), args: split("--help", " "), dir: String("."), fed: false }
+}
+
+/// `xlc --serve` in the directory `dir`.
+export fn serveLaunch(setup: *Setup, dir: *String) -> Launch {
+    return Launch { program: setup.xlc.clone(), args: setup.serveArgs(), dir: dir.clone(), fed: true }
+}
+
+/// `xl fmt --stdin` in the directory of the file, so that the `[fmt]` of its xlang.toml applies.
+export fn formatLaunch(system: System, path: *String) -> Launch {
+    return Launch { program: xlOf(system), args: split("fmt --stdin", " "), dir: dirOf(path), fed: true }
+}
+
+/// The setup in the output of `xl env --json`; the fallback when that is none.
+export fn setupOf(output: *String, system: System) -> Setup {
+    if !output.startsWith("{") || !jsonValid(output) { return fallback(system) }
+    local env = Message(output.clone())
+    local s = Setup()
+    s.xlc = env.string("/xlc")
+    s.problem = env.string("/problem")
+    // An element is a JSON string: as a member of an object it can be read like the others.
+    for a in elements(&env, "/arguments") { s.args.push(Message(format("{{\"a\":{}}}", &a.text)).string("/a")) }
+    s.shared = env.string("/cache/shared")
+    local store = storeOf(&s.shared, &env.string("/project"))
+    for m in elements(&env, "/modules") {
+        local root = Root { name: m.string("/name"), dir: m.string("/dir") }
+        if store.length() == 0 || !isBelow(&root.dir, &store) { s.own.push(root) }
+    }
+    return s
+}
+
+/// The directory of the downloaded packages, whose files are never edited; empty when it cannot be told. `xl env` does not
+/// name it (xlang src/pkg/store.xl): it is `pkg` beside the cache in the home of xlang. An `xl` without the shared
+/// cache keeps the packages in the project.
+fn storeOf(shared: *String, project: *String) -> String {
+    if shared.endsWith("/cache/xlc") || shared.endsWith("\\cache\\xlc") {
+        return format("{}/pkg", &shared.slice(0, shared.length() - 10))
+    }
+    return project.length() == 0 ? String() : format("{}/.xlang/cache", project)
+}
+
+fn fallback(system: System) -> Setup {
+    local s = Setup()
+    s.xlc = system.variable("XLC").unwrapOr(String("xlc"))
+    s.problem = String("`xl env --json` did not run; set XL, or XLC and XLANG_STD")
+    switch system.variable("XLANG_STD") {
+        case Option.Some(std) {
+            s.args = split("--import std -DfeatureDefaultAllocator=true -M", " ")
+            s.args.push(format("std={}", &std))
+        }
+        case Option.None { }
+    }
+    return s
+}
+
+#if test
+fn joined(s: *Setup) -> String {
+    local out = String()
+    for a in s.serveArgs() {out.append(format("{}|", a)) }
+    return out
+}
+
+@test fn theOptionsAreThoseOfABuild() {
+    local system = FakeSystem()
+    local s = setupOf(&String("""
+        {"project":"/p","xlc":"/x/xlc","cache":{"shared":"/home/cache/xlc","project":"/p/.xlang/build"},"modules":[
+        {"name":"h.x/a/stored","dir":"/home/pkg/h.x/a/stored@v1-ab/src","edition":""},
+        {"name":"h.x/a/near","dir":"/near/src","edition":""},{"name":"h.x/a/p","dir":"/p/src","edition":""}],
+        "arguments":["-M","std=/s d","--import","std"],"missing":[],"problem":null}
+        """).trim(), system)
+    assert!(s.xlc.equals("/x/xlc") && s.problem.length() == 0)
+    assert!(joined(&s).equals("-M|std=/s d|--import|std|--shared-cache-dir|/home/cache/xlc|--own-root|h.x/a/near|--own-root|h.x/a/p|--serve|"))
+}
+
+@test fn anOlderXlHasItsPackagesInTheProject() {
+    local system = FakeSystem()
+    local s = setupOf(&String("{\"project\":\"/p\",\"xlc\":\"/x/xlc\",\"modules\":[{\"name\":\"a\",\"dir\":\"/p/.xlang/cache/a@v1/src\"},{\"name\":\"p\",\"dir\":\"/p/src\"}],\"arguments\":[],\"problem\":\"error[E0741]\"}"), system)
+    assert!(joined(&s).equals("--own-root|p|--serve|") && s.problem.equals("error[E0741]"))
+}
+
+@test fn withoutXlTheVariablesDecide() {
+    local system = FakeSystem()
+    local s = setupOf(&String(), system)
+    assert!(s.xlc.equals("xlc") && s.problem.length() != 0 && joined(&s).equals("--serve|"))
+}
+#endif
+
+/// Whether `path` is in the directory `dir`, however the two write their separators.
+export fn isBelow(path: *String, dir: *String) -> bool {
+    local n = dir.length()
+    if path.length() <= n || n == 0 { return false }
+    for i in 0..n { if slashed(path.at(i)) != slashed(dir.at(i)) { return false } }
+    return slashed(dir.at(n - 1)) == b'/' || slashed(path.at(n)) == b'/'
+}
+
+fn slashed(c: u8) -> u8 { return c == b'\\' ? b'/' : c }
+
+@test fn aNeighbourWithTheSameStartIsNotBelow() {
+    assert!(isBelow(&String("/p/a.xl"), &String("/p")) && isBelow(&String("/a.xl"), &String("/")))
+    assert!(isBelow(&String("C:\\p\\a.xl"), &String("C:/p")))
+    assert!(!isBelow(&String("/pa/a.xl"), &String("/p")) && !isBelow(&String("/p"), &String("/p")))
 }
 
 /// The directory part of `path` (`.` when it has none).
@@ -162,7 +177,51 @@ export fn dirOf(path: *String) -> String {
     return cut <= 0 ? String(cut == 0 ? "/" : ".") : path.slice(0, cut as usize)
 }
 
-/// The environment variable `name`, else `fallback`.
-fn variable(name: str, fallback: str) -> String {
-    return get(&String(name)).unwrapOr(String(fallback))
+/// The directory of the nearest xlang.toml in or above the directory of `path`; empty outside a project.
+export fn projectOf(path: *String, system: System) -> String {
+    local dir = dirOf(path)
+    while true {
+        if system.stamp(&format("{}/xlang.toml", &dir)).length() != 0 { return dir }
+        local above = dirOf(&dir)
+        if above.equals(".") || above.length() >= dir.length() { return String() }
+        dir = above
+    }
 }
+
+#if test
+@test fn theNearestProjectWins() {
+    local system = FakeSystem()
+    system.put("/w/xlang.toml", "a")
+    system.put("/w/sub/xlang.toml", "b")
+    assert!(projectOf(&String("/w/sub/src/x.xl"), system).equals("/w/sub"))
+    assert!(projectOf(&String("/w/src/x.xl"), system).equals("/w"))
+    assert!(projectOf(&String("/x.xl"), system).length() == 0)
+    assert!(projectOf(&String("C:/w/x.xl"), system).length() == 0)
+}
+#endif
+
+/// The files whose text decides the setup of the project in `dir` (empty: outside a project).
+export fn configurationFiles(dir: *String, system: System) -> Vec<String> {
+    local out = Vec<String>()
+    if dir.length() != 0 {
+        for name in ["xlang.toml", "xlang.lock", "xlang.local.toml"] { out.push(format("{}/{}", dir, *name)) }
+    }
+    local home = String()
+    switch system.variable("XLANG_HOME") {
+        case Option.Some(set) { home = set.clone() }
+        case Option.None {
+            home = system.variable(HOME).unwrapOr(String())
+            home.append("/.xlang")
+        }
+    }
+    out.push(format("{}/toolchain.toml", &home))
+    return out
+}
+
+#if os == "windows"
+const HOME: str = "USERPROFILE"
+#elif os == "macos" || os == "linux"
+const HOME: str = "HOME"
+#else
+#error "toolchain: unknown system"
+#endif

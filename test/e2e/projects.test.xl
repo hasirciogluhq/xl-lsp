@@ -1,0 +1,57 @@
+// projects: two projects at once, each with its own compiler process; a package that one uses in place; and a
+// configuration that changes under the editor.
+from "std" import println, sleepMs
+from "std/os/args" import fromArgv
+from "github.com/hasirciogluhq/xl-lsp/server" import serve
+from "editor" import Editor, Toolchain, isGone
+
+const USER: str = "from \"example.com/e2e/two\" import two\n@entry fn main() -> i32 {\n    return two()\n}\n"
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    if fromArgv(argc, argv).length() > 1 { return serve() }
+    local toolchain = Toolchain()
+    if !toolchain.serves() {
+        println("e2e/projects skipped: the compiler has no --serve")
+        return 0
+    }
+    local e = Editor("projects")
+    e.write("one/xlang.toml", "[package]\nname = \"example.com/e2e/one\"\n")
+    e.write("two/xlang.toml", "[package]\nname = \"example.com/e2e/two\"\n")
+    e.write("two/index.xl", "export fn two() -> i32 { return 2 }\n")
+    // `xl env` wants a source file that is on disk.
+    e.write("one/main.xl", USER)
+    e.start(&toolchain.xlc, &toolchain.std)
+
+    // `one` does not depend on `two` yet.
+    e.open("one/main.xl", USER)
+    e.shows("one/main.xl", "\"code\":\"E")
+    e.open("two/index.xl", "export fn two() -> i32 { return 2 }\n")
+    e.shows("two/index.xl", "\"diagnostics\":[]")
+    local before = e.compilers()
+    e.write("one/xlang.toml", "[package]\nname = \"example.com/e2e/one\"\n\n[dependencies]\n\"example.com/e2e/two\" = { path = \"../two\" }\n")
+    e.shows("one/main.xl", "\"diagnostics\":[]")
+
+    // An edit of the package that is not saved reaches both programs.
+    e.change("two/index.xl", "export fn zwei() -> i32 { return 2 }\n")
+    e.shows("one/main.xl", "\"code\":\"E")
+    e.change("two/index.xl", "export fn two() -> i32 { return 2 }\n")
+    e.shows("one/main.xl", "\"diagnostics\":[]")
+
+    if before.length() != 0 {
+        e.check("there is a process per project", before.length() == 2 && e.compilers().length() == 2)
+        e.close("one/main.xl")
+        e.shows("one/main.xl", "\"diagnostics\":[]")
+        local left = e.compilers()
+        for _ in 0..200 {
+            if left.length() == 1 { break }
+            sleepMs(20)
+            left = e.compilers()
+        }
+        e.check("a project ends with its last file", left.length() == 1)
+        e.check("the exit code is 0", e.shutdown() == 0)
+        for pid in left { e.check("no process is left", isGone(*pid)) }
+    } else {
+        e.check("the exit code is 0", e.shutdown() == 0)
+    }
+    return e.done("projects")
+}

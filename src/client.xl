@@ -1,0 +1,68 @@
+// client: the editor, as the server writes to it: replies, notifications and requests, each one framed on
+// stdout.
+from "std" import String, Vec, Stream, format
+from "github.com/hasirciogluhq/xl-jsonrpc" import writeMessage, quote, request, response, errorResponse, notification
+
+// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#errorCodes
+/// The text changed while the answer was made.
+export const CONTENT_MODIFIED: i64 = -32801
+/// The client took the request back.
+export const REQUEST_CANCELLED: i64 = -32800
+
+/// `MessageType`.
+enum Level: i32 { Error = 1, Warning = 2 }
+
+export class Client {
+    utf8: bool          ///< it counts the columns in bytes, not in UTF-16 units
+    progress: bool      ///< it shows work done progress
+    capture: bool       ///< keep the messages in `sent` instead (tests)
+    sent: Vec<String>
+    lost: bool          ///< it reads nothing any more
+    output: Stream
+    shown: Vec<String>  ///< the errors it was told
+    tokens: i64
+
+    fn init(self, capture: bool) {
+        self.capture = capture
+        self.output = Stream(1, false)
+    }
+
+    /// Answers the request `id` (raw JSON) with the raw JSON `result`.
+    fn reply(self, id: *String, result: *String) { self.send(response(id.asStr(), result.asStr())) }
+
+    fn refuse(self, id: *String, code: i64, message: str) { self.send(errorResponse(id.asStr(), code, message)) }
+
+    fn notify(self, method: str, params: *String) { self.send(notification(method, params.asStr())) }
+
+    fn ask(self, id: *String, method: str, params: *String) { self.send(request(id.asStr(), method, params.asStr())) }
+
+    /// Writes to the log of the client, which nobody needs to look at.
+    fn log(self, message: *String) { self.message("window/logMessage", Level.Warning, message) }
+
+    /// Shows an error to the user. The same text is shown once in the life of the server.
+    fn showOnce(self, message: *String) {
+        if self.shown.contains(message) { return }
+        self.shown.push(message.clone())
+        self.show(message)
+    }
+
+    fn show(self, message: *String) { self.message("window/showMessage", Level.Error, message) }
+
+    fn message(self, method: str, level: Level, text: *String) {
+        self.notify(method, &format("{{\"type\":{},\"message\":{}}}", level as i32, &quote(text.asStr())))
+    }
+
+    /// A name, as raw JSON, that no other request or progress of this server has.
+    fn token(self) -> String {
+        self.tokens++
+        return format("\"xl-lsp/{}\"", self.tokens)
+    }
+
+    fn send(self, body: String) {
+        if self.capture {
+            self.sent.push(body)
+        } else if !writeMessage(&self.output, &body) {
+            self.lost = true
+        }
+    }
+}

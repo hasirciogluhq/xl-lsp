@@ -1,0 +1,319 @@
+// children: the real `System`: processes that run beside the message loop.
+//
+// Each process has threads of its own that block for it: one per output pipe, and one that feeds its input.
+// So neither a full pipe nor a process that is slow to end holds up the loop. What they see goes into one
+// inbox; a byte in its wake pipe ends the wait of the loop, which waits for the client in the same call.
+//
+// When this process dies, however it does, the pipes close, and `xlc --serve` ends at the end of its input.
+from "std" import String, Vec, Option, Stream, Thread, Mutex, Cond, mutexLock, mutexUnlock, condWait, condSignal,
+    threadStart, threadJoin, threadValid, sleepMs, fsReadAllString, fsStat, format, sysClockNanos
+from "std/os/process" import Command, Stdio
+from "std/os/env" import get
+from "std/sys" import sysPollIn, sysSpawnPipe
+#if os == "windows"
+from "std/sys" import sysStdHandle
+#endif
+from "system" import System, Launch, Ending, Event
+from "take" import take
+
+/// How long, in milliseconds, a dismissed process may take to end by itself.
+const GRACE: i64 = 2000
+/// How much of the end of stderr is kept.
+const ERRORS_KEPT: usize = 4096
+
+/// The events the threads saw and the loop has not taken yet.
+class Inbox {
+    lock: Mutex
+    events: Vec<Event>
+    wakeRead: Stream
+    wakeWrite: Stream
+
+    fn init(self) {
+        local ends: [i32; 2] = [-1; 2]
+        sysSpawnPipe(&ends[0])
+        self.wakeRead = Stream(ends[0], true)
+        self.wakeWrite = Stream(ends[1], true)
+    }
+
+    fn put(self, event: Event) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        // One byte for all events of a wait, so the pipe never fills up.
+        if self.events.isEmpty() { self.wakeWrite.write(&String("!")) }
+        self.events.push(event)
+    }
+
+    fn take(self) -> Vec<Event> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local events = take(&self.events, Vec<Event>())
+        if !events.isEmpty() {
+            self.wakeRead.fill()
+            self.wakeRead.pending.clear()
+        }
+        return events
+    }
+}
+
+/// One process. It stays at its address, because its threads use it.
+class Child {
+    id: u32
+    command: Command
+    inbox: *Inbox           ///< lent: the `Children` it belongs to own it
+    lock: Mutex             ///< for the four fields below, and for whether `command` has ended
+    news: Cond
+    waiting: Vec<String>    ///< input that is not written yet
+    inputEnded: bool
+    broken: bool            ///< the process takes no more input
+    errors: String          ///< written by its thread, read after that has ended
+    output: Thread
+    stderr: Thread
+    feeder: Thread
+    deadline: i64           ///< of a dismissed process: when it is killed; 0 for others
+
+    fn init(self, id: u32, launch: *Launch, inbox: *Inbox) {
+        self.id = id
+        self.inbox = inbox
+        self.command = Command(launch.program.clone())
+        for a in launch.args { self.command.arg(a.clone()) }
+        self.command.cwd(launch.dir.clone())
+        self.command.stdin(launch.fed ? Stdio.Piped : Stdio.Null)
+        self.command.stdout(Stdio.Piped)
+        self.command.stderr(Stdio.Piped)
+        self.inputEnded = !launch.fed
+    }
+
+    /// Kills the process if it still runs and waits for its threads.
+    fn drop(self) {
+        self.kill()
+        self.endInput()
+        threadJoin(self.output)
+        threadJoin(self.stderr)
+        threadJoin(self.feeder)
+        self.command.wait()
+    }
+
+    /// False when the system refuses the process or a thread.
+    fn start(self) -> bool {
+        if self.command.start().isSome() { return false }
+        self.stderr = threadStart(readErrors, self as *void)
+        self.output = threadStart(readOutput, self as *void)
+        if !self.inputEnded { self.feeder = threadStart(feed, self as *void) }
+        return threadValid(self.stderr) && threadValid(self.output) && (self.inputEnded || threadValid(self.feeder))
+    }
+
+    fn write(self, text: String) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        if self.broken || self.inputEnded { return }
+        self.waiting.push(text)
+        condSignal(&self.news)
+    }
+
+    fn endInput(self) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        self.inputEnded = true
+        condSignal(&self.news)
+    }
+
+    fn kill(self) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        self.command.kill()     // does nothing once `ended` has seen the end
+    }
+
+    fn ended(self) -> bool {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        return self.command.tryWait().isSome()
+    }
+
+    /// The input the feeder writes next, waiting for some; empty at the end of the input.
+    fn nextInput(self) -> Vec<String> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        while self.waiting.isEmpty() && !self.inputEnded { condWait(&self.news, &self.lock) }
+        return take(&self.waiting, Vec<String>())
+    }
+
+    fn setBroken(self) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        self.broken = true
+        self.waiting.clear()
+    }
+}
+
+/// The thread of stderr: reads it to its end and keeps the last part.
+fn readErrors(p: *void) {
+    local child = p as *Child
+    while child.command.errPipe.readSome(&child.errors) > 0 {
+        local n = child.errors.length()
+        if n > 2 * ERRORS_KEPT { child.errors = child.errors.slice(n - ERRORS_KEPT, ERRORS_KEPT) }
+    }
+}
+
+/// The thread of stdout: hands it on, and tells how the process ended.
+fn readOutput(p: *void) {
+    local child = p as *Child
+    while true {
+        local text = String()
+        if child.command.outPipe.readSome(&text) <= 0 { break }
+        child.inbox.put(Event.Output(child.id, text))
+    }
+    // The end is looked for, not waited for in the system: `kill` must be able to take the lock.
+    while !child.ended() { sleepMs(2) }
+    threadJoin(child.stderr)
+    child.stderr = Thread { ctx: nil }
+    local status = child.command.status
+    child.inbox.put(Event.Ended(child.id, Ending { success: status.success, code: status.code, errors: child.errors.clone() }))
+}
+
+/// The thread of stdin.
+fn feed(p: *void) {
+    local child = p as *Child
+    while true {
+        local batch = child.nextInput()
+        if batch.isEmpty() { break }
+        for text in batch {
+            if !child.command.inPipe.write(text) {
+                child.setBroken()
+                break
+            }
+        }
+    }
+    child.command.inPipe.close()
+}
+
+/// The processes of the server. Dropping it ends them all.
+export class Children {
+    list: Vec<*Child>
+    inbox: *Inbox
+    last: u32           ///< the id given last
+    wall: i64           ///< the time of day `now` saw last
+    ahead: i64          ///< how far `now` is ahead of it, because it was set back
+
+    fn init(self) { self.inbox = new Inbox() }
+
+    fn drop(self) {
+        for child in self.list { delete *child }
+        delete self.inbox
+    }
+
+    fn find(self, id: u32) -> Option<*Child> {
+        for child in self.list { if (*child).id == id { return Option.Some(*child) } }
+        return Option.None
+    }
+
+    /// Waits until `input` can be read or a process did something, at most `timeoutMs`. True when `input` can.
+    fn wait(self, input: *Stream, timeoutMs: i64) -> bool {
+        local fds: [i32; 2] = [input.fd, self.inbox.wakeRead.fd]
+#if os == "windows"
+        // The wait takes kernel handles; 0 is only this library's name for standard input.
+        if input.fd == 0 { fds[0] = sysStdHandle(0) as i32 }
+#endif
+        local limit = timeoutMs
+        local now = self.now()
+        for child in self.list {
+            local deadline = (*child).deadline
+            if deadline == 0 { continue }
+            local left = deadline > now ? deadline - now : 0
+            if left < limit { limit = left }
+        }
+        // An error counts as readable: the read that follows reports it.
+        local ready = sysPollIn(&fds[0], 2, limit as i32)
+        return ready == 0 || ready == -2
+    }
+
+    /// What the processes did since the last call. Never waits for one.
+    fn take(self) -> Vec<Event> {
+        local now = self.now()
+        for child in self.list { if (*child).deadline != 0 && now >= (*child).deadline { (*child).kill() } }
+        local out = Vec<Event>()
+        for event in self.inbox.take() {
+            switch *event {
+                case Event.Output(id, text) {
+                    if !self.isDismissed(id) { out.push(Event.Output(id, text.clone())) }
+                }
+                case Event.Ended(id, ending) {
+                    if !self.isDismissed(id) {
+                        out.push(Event.Ended(id, Ending { success: ending.success, code: ending.code, errors: ending.errors.clone() }))
+                    }
+                    self.remove(id)
+                }
+            }
+        }
+        return out
+    }
+
+    fn isDismissed(self, id: u32) -> bool {
+        switch self.find(id) {
+            case Option.Some(child) { return child.deadline != 0 }
+            case Option.None { return true }
+        }
+    }
+
+    fn remove(self, id: u32) {
+        for child, i in self.list {
+            if (*child).id == id {
+                delete self.list.remove(i)
+                return
+            }
+        }
+    }
+}
+
+impl System for Children {
+    fn start(self, launch: *Launch) -> Option<u32> {
+        self.last += 1
+        local child = new Child(self.last, launch, self.inbox)
+        if !child.start() {
+            delete child
+            return Option.None
+        }
+        self.list.push(child)
+        return Option.Some(self.last)
+    }
+
+    fn write(self, id: u32, text: String) {
+        switch self.find(id) {
+            case Option.Some(child) { child.write(text) }
+            case Option.None { }
+        }
+    }
+
+    fn endInput(self, id: u32) {
+        switch self.find(id) {
+            case Option.Some(child) { child.endInput() }
+            case Option.None { }
+        }
+    }
+
+    fn dismiss(self, id: u32) {
+        switch self.find(id) {
+            case Option.Some(child) {
+                child.endInput()
+                child.deadline = self.now() + GRACE
+            }
+            case Option.None { }
+        }
+    }
+
+    fn stamp(self, path: *String) -> String {
+        local s = fsStat(path.cstr())
+        return s.ok ? format("{}.{}", s.size, s.mtimeSec) : String()
+    }
+
+    fn read(self, path: *String) -> String { return fsReadAllString(path.cstr()) }
+
+    fn variable(self, name: str) -> Option<String> { return get(&String(name)) }
+
+    fn now(self) -> i64 {
+        local wall = sysClockNanos() / 1000000
+        // The standard library has the time of day only. Set back, it stands still here instead of delaying every timer.
+        if wall < self.wall { self.ahead += self.wall - wall }
+        self.wall = wall
+        return wall + self.ahead
+    }
+}

@@ -1,28 +1,27 @@
-// semantic: `xlc --query` output to the results of hover, definition and completion.
+// semantic: the rows of a `symbol` or `complete` answer as the results of hover, definition and completion.
 //
-// xlc writes one JSON object per line on stdout: `kind`, `name`, `signature`, `type`, `module`,
-// `doc`, and the place of the declaration when it has one: `file`, 1-based `line`/`column` (bytes),
-// exclusive `endLine`/`endColumn`.
-// https://github.com/hasirciogluhq/xlc/blob/main/docs/query.md
-from "std" import String, Vec, JsonWriter, format, join
+// A row has `kind`, `name`, `signature`, `type`, `module`, `doc`, and the place of the declaration when it has
+// one: `file`, 1-based `line`/`column` (bytes), exclusive `endLine`/`endColumn`.
+// https://github.com/hasirciogluhq/xlc/blob/main/docs/serve.md
+from "std" import String, Vec, JsonWriter, format, join, isAlnum, assert
 from "github.com/hasirciogluhq/xl-jsonrpc" import Message
-from "diagnostics" import number, absolute
 from "positions" import Columns
+from "serve" import number
 from "uri" import pathToUri
+#if test
+from "documents" import Documents
+from "system" import FakeSystem
+from "serve" import elements
 
-/// The rows of a query answer.
-export fn rows(out: *String) -> Vec<Message> {
-    local list = Vec<Message>()
-    for line in out.lines() {
-        if line.startsWith("{") { list.push(Message(line.clone())) }
-    }
-    return list
-}
+fn rowsOf(text: str) -> Vec<Message> { return elements(&Message(format("{{\"rows\":[{}]}}", text)), "/rows") }
+const ADD: str = "{\"kind\":\"function\",\"name\":\"add\",\"signature\":\"fn add(a: i32)\",\"type\":\"\",\"module\":\"m\",\"doc\":\"Adds.\",\"file\":\"/p/m.xl\",\"line\":3,\"column\":4,\"endLine\":3,\"endColumn\":7}"
+const AS: str = "{\"kind\":\"keyword\",\"name\":\"as\",\"signature\":\"\",\"type\":\"\",\"module\":\"\",\"doc\":\"\"}"
+#endif
 
 /// The `Hover` of `list`, a block per row; `null` when there is none.
 /// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#hover
 export fn hover(list: *Vec<Message>) -> String {
-    if list.length() == 0 { return String("null") }
+    if list.isEmpty() { return String("null") }
     local blocks = Vec<String>()
     for row in list { blocks.push(markdown(row)) }
     local w = JsonWriter()
@@ -33,14 +32,20 @@ export fn hover(list: *Vec<Message>) -> String {
     return w.out.clone()
 }
 
-/// The `Location[]` of the rows that have a place. A relative path is taken from `dir`.
-export fn locations(list: *Vec<Message>, dir: *String, columns: *Columns) -> String {
+#if test
+@test fn aHoverHasABlockPerRow() {
+    assert!(hover(&rowsOf("")).equals("null"))
+    assert!(hover(&rowsOf(format("{},{}", ADD, AS).asStr())).equals("{\"contents\":{\"kind\":\"markdown\",\"value\":\"```xlang\\nfn add(a: i32)\\n```\\n\\nAdds.\\n\\n---\\n\\n```xlang\\nkeyword as\\n```\"}}"))
+}
+#endif
+
+/// The `Location[]` of the rows that have a place.
+export fn locations(list: *Vec<Message>, columns: *Columns) -> String {
     local w = JsonWriter()
     w.beginArray()
     for row in list {
-        local file = row.string("/file")
-        if file.length() == 0 { continue }
-        local path = absolute(&file, dir)
+        local path = row.string("/file")
+        if path.length() == 0 { continue }
         w.beginObject()
         w.key("uri")
         w.valueString(pathToUri(&path).asStr())
@@ -55,9 +60,28 @@ export fn locations(list: *Vec<Message>, dir: *String, columns: *Columns) -> Str
     return w.out.clone()
 }
 
+#if test
+@test fn aRowWithoutAPlaceHasNoLocation() {
+    local system = FakeSystem()
+    local docs = Documents()
+    local rows = rowsOf(format("{},{}", ADD, AS).asStr())
+    assert!(locations(&rows, &Columns(true, &docs, system)).equals("[{\"uri\":\"file:///p/m.xl\",\"range\":{\"start\":{\"line\":2,\"character\":3},\"end\":{\"line\":2,\"character\":6}}}]"))
+}
+#endif
+
+/// The place a completion was asked for: the offset `at` in `source`, which is `line`:`character` for the client.
+export struct Spot {
+    source: *String     ///< lent for the call
+    at: usize
+    line: u64
+    character: u64
+}
+
 /// The `CompletionItem[]` of the rows. The client filters them by what is typed.
 /// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#completionItem
-export fn completions(list: *Vec<Message>) -> String {
+export fn completions(list: *Vec<Message>, spot: *Spot) -> String {
+    local macroCall = inMacroCall(spot.source, spot.at)
+    local next = afterWord(spot.source, spot.at)
     local w = JsonWriter()
     w.beginArray()
     for row in list {
@@ -81,11 +105,108 @@ export fn completions(list: *Vec<Message>) -> String {
             w.key("documentation")
             markup(&w, doc.asStr())
         }
+        if kind.equals("parameter") && macroCall {
+            keepText(&w, spot)
+        } else if kind.equals("parameter") && next != b'=' {
+            w.key("insertText")
+            w.valueString(format("{} = ", &name).asStr())
+        } else if kind.equals("macro") && next != b'!' {
+            w.key("insertText")
+            w.valueString(format("{}!", &name).asStr())
+        }
         w.endObject()
     }
     w.endArray()
     return w.out.clone()
 }
+
+/// The arguments of a macro have no names: the row says what is expected, and choosing it puts the word before the
+/// place back as it is.
+fn keepText(w: *JsonWriter, spot: *Spot) {
+    local start = spot.at
+    while start > 0 && isWord(spot.source.at(start - 1)) { start-- }
+    local typed = spot.source.slice(start, spot.at - start)
+    w.key("textEdit")
+    w.beginObject()
+    w.key("range")
+    w.beginObject()
+    // A word is ASCII, so it is as long in bytes as in UTF-16 units.
+    for end in [("start", typed.length() as u64), ("end", 0 as u64)] {
+        local (name, back) = *end
+        w.key(name)
+        w.beginObject()
+        w.key("line")
+        w.valueInt(spot.line as i64)
+        w.key("character")
+        w.valueInt((spot.character - back) as i64)
+        w.endObject()
+    }
+    w.endObject()
+    w.key("newText")
+    w.valueString(typed.asStr())
+    w.endObject()
+}
+
+fn isWord(c: u8) -> bool { return isAlnum(c) || c == b'_' }
+
+/// The first byte after the word at `at` and the spaces that follow it; 0 at the end of the text.
+fn afterWord(text: *String, at: usize) -> u8 {
+    local i = at
+    while i < text.length() && isWord(text.at(i)) { i++ }
+    while i < text.length() && text.at(i) == b' ' { i++ }
+    return i < text.length() ? text.at(i) : 0
+}
+
+/// Whether the place is directly in the parentheses of `NAME!(...)`, not of `@NAME(...)`. The compiler offers parameters
+/// in both and gives them one kind.
+fn inMacroCall(text: *String, at: usize) -> bool {
+    local closed: usize = 0
+    local i = at
+    while i > 0 {
+        i--
+        switch text.at(i) {
+            case b')', b']', b'}' { closed++ }
+            case b'(', b'[', b'{' {
+                if closed == 0 { return text.at(i) == b'(' && i > 0 && text.at(i - 1) == b'!' }
+                closed--
+            }
+            default { }
+        }
+    }
+    return false
+}
+
+#if test
+/// The completion of `row` at the `^` in `text`.
+fn completed(row: str, text: str) -> String {
+    local source = String(text)
+    local at = source.find("^") as usize
+    source = source.replace("^", "")
+    return completions(&rowsOf(row), &Spot { source: &source, at: at, line: 0, character: at as u64 })
+}
+const LEVEL: str = "{\"kind\":\"parameter\",\"name\":\"level\",\"signature\":\"level: i64 = 1\",\"type\":\"i64\",\"module\":\"\",\"doc\":\"\"}"
+const TWICE: str = "{\"kind\":\"macro\",\"name\":\"twice\",\"signature\":\"\",\"type\":\"\",\"module\":\"\",\"doc\":\"\"}"
+
+@test fn aCompletionHasAnItemPerRow() {
+    assert!(completed(format("{},{}", ADD, AS).asStr(), "^").equals("[{\"label\":\"add\",\"kind\":3,\"sortText\":\"0add\",\"detail\":\"fn add(a: i32)\",\"documentation\":{\"kind\":\"markdown\",\"value\":\"Adds.\"}},{\"label\":\"as\",\"kind\":14,\"sortText\":\"1as\"}]"))
+}
+
+@test fn aParameterOfAnAttributeIsInsertedAsAKey() {
+    assert!(completed(LEVEL, "@log(^)").contains("\"insertText\":\"level = \""))
+    assert!(!completed(LEVEL, "@log(le^ = 2)").contains("insertText"))
+}
+
+@test fn aParameterOfAMacroInsertsNothing() {
+    local item = completed(LEVEL, "twice!(f(1), a^)")
+    assert!(!item.contains("insertText"))
+    assert!(item.contains("\"textEdit\":{\"range\":{\"start\":{\"line\":0,\"character\":13},\"end\":{\"line\":0,\"character\":14}},\"newText\":\"a\"}"))
+}
+
+@test fn aMacroGetsItsMark() {
+    assert!(completed(TWICE, "tw^").contains("\"insertText\":\"twice!\""))
+    assert!(!completed(TWICE, "tw^ice!(1)").contains("insertText"))
+}
+#endif
 
 /// The signature as code, then the doc comment.
 fn markdown(row: *Message) -> String {
@@ -110,14 +231,29 @@ fn markup(w: *JsonWriter, text: str) {
     w.endObject()
 }
 
-/// The kinds of the rows, each at its LSP `CompletionItemKind`.
-const ITEM_KINDS: [str; 26] = ["", "", "method", "function", "", "field", "variable", "class", "interface", "module",
-    "", "", "", "enum", "keyword", "", "", "", "", "", "enumMember", "constant", "struct", "", "", "typeParameter"]
-
-/// The `CompletionItemKind` of a row kind. The protocol has none for an alias or a macro.
+/// The `CompletionItemKind` of a row kind. The protocol has none for a macro, an attribute, a parameter and an alias: they
+/// get the kind of what they are used like. A kind this server does not know is plain text.
+/// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#completionItemKind
 fn itemKind(kind: str) -> i64 {
-    for k, i in ITEM_KINDS {
-        if *k == kind { return i as i64 }
+    switch kind {
+        case "method" { return 2 }
+        case "function", "macro", "attribute" { return 3 }
+        case "field" { return 5 }
+        case "variable", "parameter" { return 6 }
+        case "class", "type" { return 7 }
+        case "interface" { return 8 }
+        case "module" { return 9 }
+        case "enum" { return 13 }
+        case "keyword" { return 14 }
+        case "enumMember" { return 20 }
+        case "constant" { return 21 }
+        case "struct" { return 22 }
+        case "typeParameter" { return 25 }
+        default { return 1 }
     }
-    return kind == "macro" ? 3 : 7
+}
+
+@test fn anUnknownKindIsPlainText() {
+    assert!(itemKind("parameter") == 6 && itemKind("attribute") == 3 && itemKind("macro") == 3)
+    assert!(itemKind("lifetime") == 1 && itemKind("") == 1)
 }

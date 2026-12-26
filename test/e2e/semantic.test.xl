@@ -1,62 +1,65 @@
-// semantic: hover, definition and completion of the real compiler, over text that is only in the
-// editor: the file on disk is empty.
-//
-// The compiler comes from `xl env --json` (or `$XLC` with `$XLANG_STD`), as in the editor. One
-// older than `--query` answers nothing; the test is skipped then.
-from "std" import String, println, format
-from "std/io/fs" import fsWrite
-from "std/io/files" import makeDirAll, removeAll
-from "std/os/process" import id, Command
-from "github.com/hasirciogluhq/xl-lsp/server" import Server
-from "github.com/hasirciogluhq/xl-lsp/toolchain" import checker
-from "github.com/hasirciogluhq/xl-lsp/uri" import pathToUri
-from "github.com/hasirciogluhq/xl-jsonrpc" import quote
+// semantic: hover, definition and completion of the real compiler, over text that is only in the editor.
+from "std" import println, format
+from "std/os/args" import fromArgv
+from "github.com/hasirciogluhq/xl-lsp/server" import serve
+from "editor" import Editor, Toolchain
 
-/// The reply to `method` at `line`:`character` (from 0).
-fn ask(server: *Server, uri: *String, method: str, line: i32, character: i32) -> String {
-    server.handle(&format("{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/{}\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{},\"character\":{}}}}}}}",
-        method, &quote(uri.asStr()), line, character))
-    return server.out.last().clone()
-}
+const SOURCE: str = """
+    struct P { x: i32 }
 
-fn expect(what: str, reply: *String, part: str) -> bool {
-    if reply.contains(part) { return true }
-    println("{}: expected {}, got: {}", what, part, reply)
-    return false
-}
+    /// Twice.
+    fn twice(p: P) -> i32 { return p.x * 2 }
 
-@entry fn main() -> i32 {
-    local dir = format("/tmp/xl-lsp-e2e-semantic-{}", id() as i64)
-    makeDirAll(&dir)
-    defer removeAll(&dir)
-    local path = format("{}/main.xl", &dir)
-    local uri = pathToUri(&path)
-    fsWrite(path.cstr(), "")
+    @entry fn main() -> i32 {
+        local p = P { x: 1 }
+        local k = "é".len as i32 + twice(p)
+        if "şş".len > 0 { local q = 5 }
+        p.
+    }
+    """
 
-    local help = Command(checker(&path).xlc.clone())
-    help.arg(String("--help"))
-    help.output()
-    if !help.outText.contains("--query") {
-        println("e2e/semantic skipped: the compiler has no --query")
+const MACROS: str = """
+    from "lib" import two
+    from "std/meta" import Source, parseDecl
+    macro plus(a: expr) { a + 1 }
+    @attribute fn log(decl: str, level: i64 = 1) -> String { return String() }
+    @log() fn f() { }
+    @entry fn main() -> i32 { return pl + two() }
+    """
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    if fromArgv(argc, argv).length() > 1 { return serve() }
+    local toolchain = Toolchain()
+    if !toolchain.serves() {
+        println("e2e/semantic skipped: the compiler has no --serve")
         return 0
     }
+    local e = Editor("semantic")
+    e.write("lib.xl", "/// Two.\nexport fn two() -> i32 { return 2 }\n")
+    e.start(&toolchain.xlc, &toolchain.std)
+    e.open("main.xl", SOURCE)
 
-    local server = Server()
-    server.capture = true
-    server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"))
-    local source = "struct P { x: i32 }\n\n/// Twice.\nfn twice(p: P) -> i32 { return p.x * 2 }\n\n@entry fn main() -> i32 {\n    local p = P { x: 1 }\n    local k = \"é\".len as i32 + twice(p)\n    if \"şş\".len > 0 { local q = 5 }\n    p.\n}\n"
-    server.handle(&format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"xlang\",\"version\":1,\"text\":{}}}}}}}",
-        &quote(uri.asStr()), &quote(source)))
-
-    // Character 31 is the start of `twice` in UTF-16 units, one less than in bytes.
-    local ok = expect("hover", &ask(&server, &uri, "hover", 7, 31), "fn twice(p: P) -> i32\\n```\\n\\nTwice.")
-    ok = expect("definition", &ask(&server, &uri, "definition", 7, 31),
-        "/main.xl\",\"range\":{\"start\":{\"line\":3,\"character\":3},\"end\":{\"line\":3,\"character\":8}}") && ok
+    // Asked before the compiler runs. Character 31 is the start of `twice` in UTF-16 units, one less than in bytes.
+    e.expect("hover", &e.ask("hover", "main.xl", 7, 31), "fn twice(p: P) -> i32\\n```\\n\\nTwice.")
+    e.expect("definition", &e.ask("definition", "main.xl", 7, 31),
+        "/main.xl\",\"range\":{\"start\":{\"line\":3,\"character\":3},\"end\":{\"line\":3,\"character\":8}}")
     // The reply counts UTF-16 units too.
-    ok = expect("definition", &ask(&server, &uri, "definition", 8, 28),
-        "\"start\":{\"line\":8,\"character\":28},\"end\":{\"line\":8,\"character\":29}") && ok
-    ok = expect("completion", &ask(&server, &uri, "completion", 9, 6), "\"label\":\"x\",\"kind\":5") && ok
-    if !ok { return 1 }
-    println("e2e/semantic ok")
-    return 0
+    e.expect("definition", &e.ask("definition", "main.xl", 8, 28),
+        "\"start\":{\"line\":8,\"character\":28},\"end\":{\"line\":8,\"character\":29}")
+    e.expect("completion", &e.ask("completion", "main.xl", 9, 6), "\"label\":\"x\",\"kind\":5")
+    e.expect("hover on nothing", &e.ask("hover", "main.xl", 1, 0), "\"result\":null")
+
+    e.change("main.xl", MACROS)
+    e.expect("definition in another file", &e.ask("definition", "main.xl", 5, 39), "/lib.xl\",\"range\":{\"start\":{\"line\":1,\"character\":10}")
+    e.expect("a macro", &e.ask("completion", "main.xl", 5, 35), "\"insertText\":\"plus!\"")
+    e.expect("an attribute", &e.ask("completion", "main.xl", 4, 1), "\"label\":\"log\",\"kind\":3")
+    e.expect("a parameter of an attribute", &e.ask("completion", "main.xl", 4, 5), "\"insertText\":\"level = \"")
+
+    // A request that is taken back has one answer all the same.
+    e.request("textDocument/completion", format("{{\"textDocument\":{{\"uri\":\"{}\"}},\"position\":{{\"line\":5,\"character\":35}}}}", &e.uri("main.xl")).asStr())
+    e.notify("$/cancelRequest", format("{{\"id\":{}}}", e.lastId).asStr())
+    e.check("a cancelled request is answered", e.reply().length() != 0)
+
+    e.check("the exit code is 0", e.shutdown() == 0)
+    return e.done("semantic")
 }

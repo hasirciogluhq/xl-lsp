@@ -1,76 +1,57 @@
-// diagnostics: the server checks a real file with the real compiler and publishes what it reports,
-// follows the changes of the open text without a save, and formats that text with `xl fmt`.
-//
-// The compiler comes from `xl env --json` (or `$XLC` with `$XLANG_STD`), as in the editor. The
-// formatter needs `xl` (`$XL`, else on PATH); without one, that step is skipped.
-from "std" import String, println, format
-from "std/io/fs" import fsWrite, fsRemove
-from "std/io/files" import makeDirAll, removeAll
-from "std/os/process" import id
-from "github.com/hasirciogluhq/xl-lsp/server" import Server
-from "github.com/hasirciogluhq/xl-lsp/uri" import pathToUri
-from "github.com/hasirciogluhq/xl-jsonrpc" import quote
+// diagnostics: they come and go while the user types, in the file and in the files it imports, and the open text is
+// formatted with `xl fmt`.
+from "std" import println, format
+from "std/os/args" import fromArgv
+from "github.com/hasirciogluhq/xl-lsp/server" import serve
+from "editor" import Editor, Toolchain
 
-fn change(server: *Server, uri: *String, text: str) {
-    server.handle(&format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"contentChanges\":[{{\"text\":{}}}]}}}}",
-        &quote(uri.asStr()), &quote(text)))
-}
+const GOOD: str = "@entry fn main() -> i32 {\n    return 0\n}\n"
 
-@entry fn main() -> i32 {
-    local dir = format("/tmp/xl-lsp-e2e-{}", id() as i64)
-    makeDirAll(&dir)
-    defer removeAll(&dir)
-    local path = format("{}/main.xl", &dir)
-    local uri = pathToUri(&path)
-    local bad = String("@entry fn main() -> i32 {\n  return \"ş\".len as i32 + y\n}\n")
-    fsWrite(path.cstr(), bad.asStr())
-
-    local server = Server()
-    server.capture = true
-    server.handle(&String("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"))
-    local open = format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"xlang\",\"version\":1,\"text\":{}}}}}}}",
-        &quote(uri.asStr()), &quote(bad.asStr()))
-    server.handle(&open)
-    server.work(nil)
-    local published = server.out.last()
-    if !published.contains("publishDiagnostics") || !published.contains("\"code\":\"E0706\"") || !published.contains("\"line\":1,\"character\":26") {
-        println("expected E0706 at line 1, UTF-16 character 26, got: {}", published)
-        return 1
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    if fromArgv(argc, argv).length() > 1 { return serve() }
+    local toolchain = Toolchain()
+    if !toolchain.serves() {
+        println("e2e/diagnostics skipped: the compiler has no --serve")
+        return 0
     }
+    local e = Editor("diagnostics")
+    e.write("p/xlang.toml", "[package]\nname = \"example.com/e2e/p\"\n")
+    e.write("p/lib.xl", "export fn two() -> i32 { return 2 }\n")
+    e.start(&toolchain.xlc, &toolchain.std)
 
-    // Typing: only the editor has the new text. A change while a check runs replaces that check, so
-    // one result is published, the one of the last text.
-    local before = server.out.length()
-    change(&server, &uri, "@entry fn main() -> i32 {\n\n    return z\n}\n")
-    server.start(server.docs.get(0))
-    change(&server, &uri, "@entry fn main() -> i32 {\n    return 0\n}\n")
-    server.work(nil)
-    if server.out.length() != before + 1 || !server.out.last().contains("\"diagnostics\":[]") {
-        println("expected one publish that clears the diagnostics, got {}: {}", (server.out.length() - before) as i64, server.out.last())
-        return 1
-    }
+    // Only the editor has the file. The place counts UTF-16 units.
+    e.open("p/main.xl", "@entry fn main() -> i32 {\n  return \"ş\".len as i32 + y\n}\n")
+    e.shows("p/main.xl", "\"version\":1,\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":26}")
+    e.change("p/main.xl", GOOD)
+    e.shows("p/main.xl", "\"version\":2,\"diagnostics\":[]")
 
-    // Saving checks at once.
-    change(&server, &uri, bad.asStr())
-    local save = format("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}", &quote(uri.asStr()))
-    server.handle(&save)
-    server.work(nil)
-    if !server.out.last().contains("\"code\":\"E0706\"") {
-        println("expected E0706 after the save, got: {}", server.out.last())
-        return 1
-    }
+    // A burst of changes: only the last text is shown.
+    for text in ["a", "ab", "abc"] { e.change("p/main.xl", format("@entry fn main() -> i32 {{\n    return {}\n}}\n", *text).asStr()) }
+    local shown = e.until("publishDiagnostics")
+    e.expect("a burst", &shown, "unknown name `abc`")
+    e.expect("a burst", &shown, "\"version\":5,")
 
-    local formatting = format("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"options\":{{\"tabSize\":4,\"insertSpaces\":true}}}}}}", &quote(uri.asStr()))
-    server.handle(&formatting)
-    local edits = server.out.last()
-    if !edits.contains("\"id\":2") {
-        println("no formatting reply: {}", edits)
-        return 1
-    }
-    if edits.contains("newText") && !edits.contains(".len as i32 + y\\n}") {
-        println("unexpected formatting: {}", edits)
-        return 1
-    }
-    println("e2e/diagnostics ok (formatting {})", edits.contains("newText") ? "checked" : "skipped: no xl")
-    return 0
+    // An error in an imported file, which is on disk.
+    e.write("p/lib.xl", "export fn two() -> i32 { return zwei }\n")
+    e.change("p/main.xl", "from \"lib\" import two\n@entry fn main() -> i32 {\n    return two()\n}\n")
+    e.shows("p/lib.xl", "unknown name `zwei`")
+    // It is opened and mended there, and the file that imports it follows.
+    e.open("p/lib.xl", "export fn two() -> i32 { return 2 }\n")
+    e.shows("p/lib.xl", "\"diagnostics\":[]")
+    e.change("p/lib.xl", "export fn drei() -> i32 { return 3 }\n")
+    e.shows("p/main.xl", "\"code\":\"E")
+    e.change("p/lib.xl", "export fn two() -> i32 { return 2 }\n")
+    e.shows("p/main.xl", "\"diagnostics\":[]")
+    // Closed, the text on disk counts again.
+    e.close("p/lib.xl")
+    e.shows("p/lib.xl", "unknown name `zwei`")
+    e.close("p/main.xl")
+    e.shows("p/lib.xl", "\"diagnostics\":[]")
+
+    e.open("p/main.xl", "@entry fn main() -> i32 {\n  return 0\n}\n")
+    e.request("textDocument/formatting", format("{{\"textDocument\":{{\"uri\":\"{}\"}},\"options\":{{\"tabSize\":4,\"insertSpaces\":true}}}}", &e.uri("p/main.xl")).asStr())
+    e.expect("formatting", &e.reply(), "\"newText\":\"@entry fn main() -> i32 {\\n    return 0\\n}\\n\"")
+
+    e.check("the exit code is 0", e.shutdown() == 0)
+    return e.done("diagnostics")
 }

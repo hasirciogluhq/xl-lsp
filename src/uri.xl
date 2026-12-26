@@ -2,7 +2,7 @@
 // percent-encoded (RFC 3986 section 2.1). A Windows path is `file:///C:/dir/file.xl`.
 // https://www.rfc-editor.org/rfc/rfc8089
 // https://www.rfc-editor.org/rfc/rfc3986
-from "std" import String, isAlnum, hexValue
+from "std" import String, isAlnum, hexValue, assert
 
 /// The path of a `file:` URI; empty for any other scheme.
 export fn uriToPath(uri: *String) -> String {
@@ -27,6 +27,13 @@ export fn uriToPath(uri: *String) -> String {
     return out
 }
 
+@test fn aFileUriIsAPath() {
+    assert!(uriToPath(&String("file:///a%20b/c.xl")).equals("/a b/c.xl"))
+    assert!(uriToPath(&String("file:///C:/x/y.xl")).equals("C:/x/y.xl"))
+    assert!(uriToPath(&String("file:///c%3A/x/y.xl")).equals("c:/x/y.xl"))
+    assert!(uriToPath(&String("untitled:1")).length() == 0)
+}
+
 /// The `file:` URI of an absolute path.
 export fn pathToUri(path: *String) -> String {
     local out = String("file://")
@@ -43,6 +50,11 @@ export fn pathToUri(path: *String) -> String {
         }
     }
     return out
+}
+
+@test fn aPathIsAFileUri() {
+    assert!(pathToUri(&String("/a b/ç.xl")).equals("file:///a%20b/%C3%A7.xl"))
+    assert!(pathToUri(&String("C:\\x\\y.xl")).equals("file:///C:/x/y.xl"))
 }
 
 fn hex(v: u8) -> u8 {

@@ -1,333 +1,428 @@
 // server: the LSP lifecycle and the text document requests the server answers.
 //
 //   initialize / initialized / shutdown / exit   the lifecycle
-//   textDocument/didOpen, didChange, didClose    the open documents (full text sync)
-//   textDocument/didOpen, didChange, didSave     diagnostics from `xlc --check` over the open text
+//   textDocument/didOpen, didChange, didClose    the open documents (full text sync), given on to their project
+//   textDocument/didSave                         a check at once
+//   textDocument/hover, definition, completion   asked of the project of the file (project.xl)
 //   textDocument/formatting                      `xl fmt --stdin` over the open text
-//   textDocument/hover, definition, completion   `xlc --query` over the open text
-// A check runs beside the messages (`work`): it starts once the client is quiet, and a change of its
-// document stops it, so typing never waits for the compiler. One check runs at a time.
-// Columns are UTF-16 units, or bytes when the client offers `utf-8` (LSP 3.17): the server then
-// announces `positionEncoding: utf-8` (positions.xl).
+//   $/cancelRequest                              given on to who works at the request
+// The loop waits for the client and for the processes at once, and for neither alone: a message is handled without
+// waiting for the compiler, and its answer goes out when it comes.
+//
+// A project is the directory of the nearest xlang.toml, with one `xlc --serve` from its first open file to its last.
+// The files outside a project share one: `xl` gives all of them the same options.
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
-from "std" import String, Vec, Stream, stdin, print, format
-from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, frame, Message, Kind, quote, response, errorResponse,
-    notification, METHOD_NOT_FOUND, INVALID_REQUEST
-from "std/os/process" import Command
-from "uri" import uriToPath, pathToUri
-from "toolchain" import Checker, checker, startCheck, waitInput, Ready, query, formatText, dirOf
-from "diagnostics" import convert, array, number
-from "semantic" import rows, hover, locations, completions
-from "positions" import Columns, byteColumn, units
+from "std" import String, Vec, Option, stdin, format
+from "github.com/hasirciogluhq/xl-jsonrpc" import readMessage, Message, Kind, quote, METHOD_NOT_FOUND, INVALID_REQUEST
+from "children" import Children
+from "client" import Client, CONTENT_MODIFIED, REQUEST_CANCELLED
+from "documents" import Documents
+from "findings" import Findings
+from "positions" import endOf
+from "project" import Project, Compilers, Wanted, Edit, nothing
+from "serve" import elements, integer, number
+from "system" import System, Event
+from "toolchain" import formatLaunch, projectOf
+from "uri" import uriToPath
+#if test
+from "std" import assert
+from "system" import FakeSystem, Ending
+#endif
 
 /// The server's version, sent in `serverInfo`.
 export const VERSION: str = "0.4.0" // x-release-please-version
 
-/// How long, in milliseconds, the client is quiet before a changed document is checked.
-const PAUSE: i32 = 200
+/// How often, in milliseconds, the files that decide how a project is built are looked at.
+const WATCH: i64 = 2000
+/// The longest wait of the loop, in milliseconds.
+const IDLE: i64 = 60000
 
-/// When a document is to be checked.
-export enum Due: i32 {
-    No,
-    Pause, ///< it changed: once the client is quiet
-    Now    ///< it was opened or saved: at once, with the toolchain looked up again
-}
-
-/// One open document and the other files its last check published diagnostics for.
-class Document {
-    uri: String
-    text: String
-    related: Vec<String>
-    checker: Checker ///< the compiler of the last open or save
-    due: Due
+/// A run of the formatter.
+struct Formatting {
+    process: u32
+    reply: String       ///< the id of the request, raw JSON
+    path: String
+    version: i64        ///< of the text it reads
+    output: String
 }
 
 export class Server {
-    docs: Vec<Document>
-    utf8: bool
+    system: System      ///< lent
+    client: *Client     ///< these four are lent to the projects, so they stay at their address
+    docs: *Documents
+    findings: *Findings
+    compilers: *Compilers
+    projects: Vec<*Project>
+    formattings: Vec<Formatting>
+    watchAt: i64
     shuttingDown: bool
-    out: Vec<String> ///< every message written, when `capture` is set (tests)
-    capture: bool
-    running: *Command ///< the check that runs, nil for none
-    checked: String   ///< the URI of the document it checks
 
-    fn drop(self) { self.cancel() }
+    /// With `capture` nothing is written: `client.sent` has the messages.
+    fn init(self, system: System, capture: bool) {
+        self.system = system
+        self.client = new Client(capture)
+        self.docs = new Documents()
+        self.findings = new Findings(self.client, self.docs)
+        self.compilers = new Compilers()
+    }
+
+    fn drop(self) {
+        for p in self.projects { delete *p }
+        delete self.compilers
+        delete self.findings
+        delete self.docs
+        delete self.client
+    }
 
     /// Handles one message; returns the process exit code after `exit`, else -1.
     fn handle(self, body: *String) -> i32 {
         local msg = Message(body.clone())
-        if msg.kind == Kind.Invalid {
-            self.send(errorResponse("null", INVALID_REQUEST, "not a JSON-RPC message"))
-            return -1
+        local id = &msg.id
+        switch msg.kind {
+            case Kind.Invalid { self.client.refuse(&String("null"), INVALID_REQUEST, "not a JSON-RPC message") }
+            case Kind.Response {
+                local accepted = msg.raw("/error").length() == 0
+                for p in self.projects { (*p).progress.answered(id, accepted) }
+            }
+            case Kind.Notification { return self.notified(&msg) }
+            case Kind.Request {
+                if self.shuttingDown {
+                    self.client.refuse(id, INVALID_REQUEST, "the server is shutting down")
+                } else {
+                    self.requested(&msg)
+                }
+            }
         }
-        local method = &msg.method
-        local id = msg.id.asStr()
+        return -1
+    }
+
+    fn notified(self, msg: *Message) -> i32 {
         local uri = msg.string("/params/textDocument/uri")
-        if method.equals("initialize") {
-            self.utf8 = msg.raw("/params/capabilities/general/positionEncodings").contains("\"utf-8\"")
-            self.send(response(id, capabilities(self.utf8).asStr()))
-        } else if method.equals("shutdown") {
-            self.shuttingDown = true
-            self.send(response(id, "null"))
-        } else if method.equals("exit") {
-            return self.shuttingDown ? 0 : 1
-        } else if method.equals("textDocument/didOpen") {
-            self.update(&uri, msg.string("/params/textDocument/text"))
-            self.schedule(&uri, Due.Now)
-        } else if method.equals("textDocument/didChange") {
-            self.update(&uri, msg.string("/params/contentChanges/0/text"))
-            self.schedule(&uri, Due.Pause)
-        } else if method.equals("textDocument/didSave") {
-            self.schedule(&uri, Due.Now)
-        } else if method.equals("textDocument/didClose") {
-            local i = self.find(&uri)
-            if i >= 0 {
-                if self.checked.equals(&uri) { self.cancel() }
-                local doc = self.docs.remove(i as usize)
-                for path in doc.related { self.publishRelated(path, &String("[]")) }
-                self.publish(&uri, &String("[]"))
+        local path = keyOf(&uri)
+        switch msg.method.asStr() {
+            case "exit" { return self.shuttingDown ? 0 : 1 }
+            case "$/cancelRequest" { self.cancel(&msg.raw("/params/id")) }
+            case "textDocument/didOpen" {
+                self.docs.put(&uri, &path, integer(msg, "/params/textDocument/version"), msg.string("/params/textDocument/text"))
+                self.enter(&uri, &path)
             }
-        } else if method.equals("textDocument/formatting") {
-            self.send(response(id, self.format(&uri).asStr()))
-        } else if method.equals("textDocument/hover") {
-            self.send(response(id, hover(&rows(&self.ask(&msg, &uri, "symbol"))).asStr()))
-        } else if method.equals("textDocument/definition") {
-            local path = uriToPath(&uri)
-            local columns = Columns(self.utf8)
-            local i = self.find(&uri)
-            // The compiler read the open text of this file, and the others from the disk.
-            if i >= 0 { columns.add(&path, &self.docs.get(i as usize).text) }
-            self.send(response(id, locations(&rows(&self.ask(&msg, &uri, "symbol")), &dirOf(&path), &columns).asStr()))
-        } else if method.equals("textDocument/completion") {
-            self.send(response(id, completions(&rows(&self.ask(&msg, &uri, "complete"))).asStr()))
-        } else if msg.kind == Kind.Request {
-            self.send(errorResponse(id, METHOD_NOT_FOUND, format("unhandled method {}", method).asStr()))
+            case "textDocument/didChange" {
+                // Each change is the whole text, so the last one counts.
+                local changes = elements(msg, "/params/contentChanges")
+                if changes.isEmpty() || self.docs.find(&path).isNone() { return -1 }
+                self.docs.put(&uri, &path, integer(msg, "/params/textDocument/version"), changes.last().string("/text"))
+                for p in self.projects { (*p).edited(&path, Edit.Changed) }
+            }
+            case "textDocument/didSave" { for p in self.projects { (*p).saved(&path) } }
+            case "textDocument/didClose" {
+                self.leave(&path)
+                self.docs.close(&path)
+            }
+            default { }
         }
         return -1
     }
 
-    /// Stores the text of `uri`, opening the document when it is new.
-    fn update(self, uri: *String, source: String) {
-        local i = self.find(uri)
-        if i >= 0 {
-            self.docs.get(i as usize).text = source
+    fn requested(self, msg: *Message) {
+        local id = &msg.id
+        switch msg.method.asStr() {
+            case "initialize" {
+                self.client.utf8 = msg.raw("/params/capabilities/general/positionEncodings").contains("\"utf-8\"")
+                self.client.progress = msg.raw("/params/capabilities/window/workDoneProgress").equals("true")
+                self.client.reply(id, &capabilities(self.client.utf8))
+            }
+            case "shutdown" {
+                self.shuttingDown = true
+                for p in self.projects { (*p).stop() }
+                self.client.reply(id, &String("null"))
+            }
+            case "textDocument/hover" { self.ask(msg, Wanted.Hover) }
+            case "textDocument/definition" { self.ask(msg, Wanted.Definition) }
+            case "textDocument/completion" { self.ask(msg, Wanted.Completion) }
+            case "textDocument/formatting" { self.format(id, &keyOf(&msg.string("/params/textDocument/uri"))) }
+            default { self.client.refuse(id, METHOD_NOT_FOUND, format("unhandled method {}", &msg.method).asStr()) }
+        }
+    }
+
+    // ---- the projects ----
+
+    /// Gives an open document to its project, which starts when it is the first one.
+    fn enter(self, uri: *String, path: *String) {
+        // Only a file has a place in a program.
+        if uriToPath(uri).length() == 0 { return }
+        if self.homeOf(path).isNone() { self.projectIn(projectOf(path, self.system)).add(path) }
+        for p in self.projects { (*p).edited(path, Edit.Opened) }
+    }
+
+    /// Takes a document that is still open from its project, which ends when it was the last one.
+    fn leave(self, path: *String) {
+        for p in self.projects { (*p).edited(path, Edit.Closed) }
+        for p, i in self.projects {
+            local project = *p
+            if !project.has(path) { continue }
+            project.remove(path)
+            if project.isEmpty() {
+                project.stop()
+                self.projects.remove(i)
+                delete project
+            }
             return
         }
-        local doc = Document()
-        doc.uri = uri.clone()
-        doc.text = source
-        self.docs.push(doc)
     }
 
-    fn find(self, uri: *String) -> i64 {
-        for d, i in self.docs {
-            if d.uri.equals(uri) { return i as i64 }
-        }
-        return -1
+    /// The project of the open file `path`.
+    fn homeOf(self, path: *String) -> Option<*Project> {
+        for p in self.projects { if (*p).has(path) { return Option.Some(*p) } }
+        return Option.None
     }
 
-    /// Marks the document `uri` to be checked, and stops the check of its older text.
-    fn schedule(self, uri: *String, due: Due) {
-        local i = self.find(uri)
-        if i < 0 || uriToPath(uri).length() == 0 { return }
-        local doc = self.docs.get(i as usize)
-        // The file on disk does not change while typing.
-        if due == Due.Pause && doc.checker.fromDisk { return }
-        if self.checked.equals(uri) { self.cancel() }
-        if doc.due != Due.Now { doc.due = due }
+    /// The project of the directory `dir`, made when there is none.
+    fn projectIn(self, dir: String) -> *Project {
+        for p in self.projects { if (*p).dir.equals(&dir) { return *p } }
+        self.projects.push(new Project(dir, self.system, self.client, self.docs, self.findings, self.compilers))
+        return *self.projects.last()
     }
 
-    /// The index of the document to check next (an opened or saved one first), -1 for none.
-    fn next(self) -> i64 {
-        local found = -1 as i64
-        for d, i in self.docs {
-            if d.due == Due.Now { return i as i64 }
-            if d.due == Due.Pause && found < 0 { found = i as i64 }
-        }
-        return found
-    }
-
-    /// Runs the checks that are due. Returns when none is left, or as soon as a message waits on
-    /// `input`; the check that runs then goes on. With nil it runs all of them to their end.
-    fn work(self, input: *Stream) {
-        while true {
-            if self.running != nil {
-                if waitInput(input, self.running, -1) == Ready.Input { return }
-                if self.running.errPipe.readSome(&self.running.errText) <= 0 { self.finish() }
-                continue
+    /// Moves the files whose nearest xlang.toml is another one than before.
+    fn rehome(self) {
+        for doc in self.docs.list {
+            switch self.homeOf(&doc.path) {
+                case Option.Some(home) {
+                    if projectOf(&doc.path, self.system).equals(&home.dir) { continue }
+                    self.leave(&doc.path)
+                    self.enter(&doc.uri, &doc.path)
+                }
+                case Option.None { }
             }
-            local i = self.next()
-            if i < 0 { return }
-            local pause = self.docs.get(i as usize).due == Due.Pause ? PAUSE : 0
-            if input != nil && waitInput(input, nil, pause) == Ready.Input { return }
-            self.start(self.docs.get(i as usize))
         }
     }
 
-    /// Starts the check of `doc`.
-    fn start(self, doc: *Document) {
-        local path = uriToPath(&doc.uri)
-        if doc.due == Due.Now || doc.checker.xlc.length() == 0 {
-            doc.checker = checker(&path)
-            if doc.checker.problem.length() != 0 { self.log(doc.checker.problem.asStr()) }
+    // ---- the requests ----
+
+    fn ask(self, msg: *Message, what: Wanted) {
+        local path = keyOf(&msg.string("/params/textDocument/uri"))
+        switch self.homeOf(&path) {
+            case Option.Some(p) { p.ask(&msg.id, what, &path, number(msg, "/params/position/line"), number(msg, "/params/position/character")) }
+            case Option.None { self.client.reply(&msg.id, &nothing(what)) }
         }
-        doc.due = Due.No
-        local source = &doc.text
-        if doc.checker.fromDisk { source = nil }
-        self.running = startCheck(&doc.checker, &path, source)
-        if self.running == nil {
-            self.log(format("cannot run the compiler `{}`", &doc.checker.xlc).asStr())
+    }
+
+    fn cancel(self, id: *String) {
+        for p in self.projects { if (*p).cancel(id) { return } }
+        for f, i in self.formattings {
+            if !f.reply.equals(id) { continue }
+            self.system.dismiss(f.process)
+            self.formattings.remove(i)
+            self.client.refuse(id, REQUEST_CANCELLED, "cancelled")
             return
         }
-        self.checked = doc.uri.clone()
     }
 
-    /// Stops the check that runs; its document stays as it was published last.
-    fn cancel(self) {
-        if self.running == nil { return }
-        self.running.kill()
-        self.running.wait()
-        delete self.running
-        self.running = nil
-        self.checked = String()
-    }
-
-    /// Takes the result of the check that ended.
-    fn finish(self) {
-        local status = self.running.wait()
-        local output = self.running.errText.clone()
-        delete self.running
-        self.running = nil
-        local uri = self.checked.clone()
-        self.checked = String()
-        local i = self.find(&uri)
-        if i < 0 { return }
-        local doc = self.docs.get(i as usize)
-        if status.success || output.contains("{\"code\":") {
-            self.diagnose(doc, &output)
-        } else if !doc.checker.fromDisk && output.contains("--overlay") {
-            // An older compiler refuses the option.
-            doc.checker.fromDisk = true
-            self.running = startCheck(&doc.checker, &uriToPath(&uri), nil)
-            if self.running != nil { self.checked = uri.clone() }
-        } else {
-            // It failed without a diagnostic: what was published last stays.
-            self.log(format("the check of {} failed: {}", &uri, &output).asStr())
+    /// Starts the formatter over the open text of `path`. The answer is a `TextEdit[]`, empty when nothing changes or the
+    /// formatter fails (a syntax error, no `xl`).
+    fn format(self, id: *String, path: *String) {
+        switch self.docs.find(path) {
+            case Option.Some(doc) {
+                switch self.system.start(&formatLaunch(self.system, path)) {
+                    case Option.Some(process) {
+                        self.system.write(process, doc.text.clone())
+                        self.system.endInput(process)
+                        self.formattings.push(Formatting { process: process, reply: id.clone(), path: path.clone(), version: doc.version, output: String() })
+                        return
+                    }
+                    case Option.None { }
+                }
+            }
+            case Option.None { }
         }
+        self.client.reply(id, &String("[]"))
     }
 
-    /// Publishes what the compiler reported for `doc`: for the file itself (an empty list clears it)
-    /// and for each other file it names. Files the previous check named and this one does not are
-    /// cleared.
-    fn diagnose(self, doc: *Document, output: *String) {
-        local path = uriToPath(&doc.uri)
-        local columns = Columns(self.utf8)
-        if !doc.checker.fromDisk { columns.add(&path, &doc.text) }
-        local files = convert(output, &dirOf(&path), &path, &columns)
-        local own = String("[]")
-        local related = Vec<String>()
-        for f in files {
-            if f.path.equals(&path) {
-                own = array(&f.items)
-            } else {
-                self.publishRelated(&f.path, &array(&f.items))
-                related.push(f.path.clone())
+    fn formatted(self, f: *Formatting, success: bool) {
+        switch self.docs.find(&f.path) {
+            case Option.Some(doc) {
+                if doc.version != f.version {
+                    self.client.refuse(&f.reply, CONTENT_MODIFIED, "the text changed")
+                    return
+                }
+                if success && !f.output.equals(&doc.text) {
+                    // One edit over the whole text.
+                    local end = endOf(&doc.text, self.client.utf8)
+                    self.client.reply(&f.reply, &format("[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]",
+                        end.line, end.character, &quote(f.output.asStr())))
+                    return
+                }
+            }
+            case Option.None { }
+        }
+        self.client.reply(&f.reply, &String("[]"))
+    }
+
+    // ---- the processes and the time ----
+
+    fn event(self, event: *Event) {
+        for p in self.projects { if (*p).event(event) { return } }
+        switch *event {
+            case Event.Output(id, text) {
+                for f in self.formattings {
+                    if f.process != id { continue }
+                    f.output.append(&text)
+                    return
+                }
+            }
+            case Event.Ended(id, ending) {
+                local success = ending.success
+                for f, i in self.formattings {
+                    if f.process != id { continue }
+                    local done = self.formattings.remove(i)
+                    self.formatted(&done, success)
+                    return
+                }
             }
         }
-        self.publish(&doc.uri, &own)
-        for old in doc.related {
-            if !related.contains(old) { self.publishRelated(old, &String("[]")) }
+    }
+
+    /// Does what is due.
+    fn tick(self) {
+        if self.shuttingDown { return }
+        local now = self.system.now()
+        if now >= self.watchAt {
+            self.watchAt = now + WATCH
+            self.rehome()
+            for p in self.projects { (*p).watch() }
         }
-        doc.related = related
+        for p in self.projects { (*p).tick() }
     }
 
-    /// Publishes for a file another document's check named. One that is open is left alone: its own
-    /// check reads its open text, this one read the disk.
-    fn publishRelated(self, path: *String, diagnostics: *String) {
-        local uri = pathToUri(path)
-        for d in self.docs {
-            if uriToPath(&d.uri).equals(path) { return }
+    /// How long the loop may wait, in milliseconds, when nothing happens.
+    fn timeout(self) -> i64 {
+        if self.shuttingDown || self.projects.isEmpty() { return IDLE }
+        local first = self.watchAt
+        for p in self.projects {
+            local at = (*p).nextAt()
+            if at < first { first = at }
         }
-        self.publish(&uri, diagnostics)
+        local now = self.system.now()
+        return first > now ? first - now : 0
     }
+}
 
-    /// What the compiler answers to the query `kind` at the position of `msg` in the open text of
-    /// `uri`; empty when the document is not open.
-    fn ask(self, msg: *Message, uri: *String, kind: str) -> String {
-        local path = uriToPath(uri)
-        local i = self.find(uri)
-        if path.length() == 0 || i < 0 { return String() }
-        local doc = self.docs.get(i as usize)
-        if doc.checker.xlc.length() == 0 { doc.checker = checker(&path) }
-        local line = number(msg, "/params/position/line")
-        local column = byteColumn(&doc.text, line, number(msg, "/params/position/character"), self.utf8)
-        return query(&doc.checker, &path, &doc.text, kind, line + 1, column + 1)
-    }
-
-    /// The `TextEdit[]` that formats the open text of `uri` (empty when nothing changes or the
-    /// formatter fails).
-    fn format(self, uri: *String) -> String {
-        local i = self.find(uri)
-        if i < 0 { return String("[]") }
-        local source = &self.docs.get(i as usize).text
-        local formatted = formatText(&uriToPath(uri), source)
-        if formatted.isNone() { return String("[]") }
-        local result = formatted.unwrap()
-        if result.equals(source) { return String("[]") }
-        // One edit over the whole text: from the start to the end of its last line.
-        local lines: u64 = 0
-        local start: usize = 0
-        for k in 0..source.length() {
-            if source.at(k) == b'\n' {
-                lines++
-                start = k + 1
-            }
-        }
-        local last = self.utf8 ? (source.length() - start) as u64 : units(source, start, source.length())
-        local newText = quote(result.asStr())
-        return format("[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]",
-            lines, last, &newText)
-    }
-
-    fn publish(self, uri: *String, diagnostics: *String) {
-        local params = format("{{\"uri\":{},\"diagnostics\":{}}}", &quote(uri.asStr()), diagnostics)
-        self.send(notification("textDocument/publishDiagnostics", params.asStr()))
-    }
-
-    /// A `window/logMessage` of type Warning.
-    fn log(self, message: str) {
-        local params = format("{{\"type\":2,\"message\":{}}}", &quote(message))
-        self.send(notification("window/logMessage", params.asStr()))
-    }
-
-    fn send(self, body: String) {
-        if self.capture {
-            self.out.push(body)
-            return
-        }
-        print(&frame(&body))
-    }
+/// What a document is called here: the path of a file, the whole URI of anything else.
+fn keyOf(uri: *String) -> String {
+    local path = uriToPath(uri)
+    return path.length() != 0 ? path : uri.clone()
 }
 
 /// The `InitializeResult`.
 fn capabilities(utf8: bool) -> String {
     local encoding = utf8 ? "\"positionEncoding\":\"utf-8\"," : ""
-    return format("{{\"capabilities\":{{{}\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"xl-lsp\",\"version\":\"{}\"}}}}",
+    return format("{{\"capabilities\":{{{}\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"xl-lsp\",\"version\":\"{}\"}}}}",
         encoding, VERSION)
 }
 
-/// Serves on stdin and stdout until `exit` or end-of-file; returns the exit code.
+/// Serves on stdin and stdout until `exit` or the end of the input; returns the exit code. No process outlives it.
 export fn serve() -> i32 {
-    local server = Server()
+    local system = Children()
+    local server = Server(system, false)
     local input = stdin()
-    while true {
+    while !server.client.lost {
         // Bytes read ahead belong to the next message; the descriptor does not show them.
-        if input.pending.length() == 0 { server.work(input) }
-        local msg = readMessage(input)
-        if msg.isNone() { break }
-        local body = msg.unwrap()
-        local code = server.handle(&body)
-        if code >= 0 { return code }
+        if input.pending.length() != 0 || system.wait(input, server.timeout()) {
+            switch readMessage(input) {
+                case Option.Some(body) {
+                    local code = server.handle(&body)
+                    if code >= 0 { return code }
+                }
+                case Option.None { break }
+            }
+        }
+        for event in system.take() { server.event(event) }
+        server.tick()
     }
     return server.shuttingDown ? 0 : 1
 }
+
+#if test
+/// Sends `method` with the raw JSON `params`, as a request when `id` is not 0.
+fn tell(server: *Server, id: i32, method: str, params: str) -> i32 {
+    local head = id != 0 ? format("\"id\":{},", id) : String()
+    return server.handle(&format("{{\"jsonrpc\":\"2.0\",{}\"method\":\"{}\",\"params\":{}}}", &head, method, params))
+}
+
+fn openFile(server: *Server, uri: str) {
+    tell(server, 0, "textDocument/didOpen", format("{{\"textDocument\":{{\"uri\":\"{}\",\"version\":1,\"text\":\"a\"}}}}", uri).asStr())
+}
+
+fn endedWell() -> Ending { return Ending { success: true, code: 0, errors: String() } }
+
+fn closeFile(server: *Server, uri: str) {
+    tell(server, 0, "textDocument/didClose", format("{{\"textDocument\":{{\"uri\":\"{}\"}}}}", uri).asStr())
+}
+
+@test fn aDocumentThatIsNotOpenHasNoAnswer() {
+    local system = FakeSystem()
+    local server = Server(system, true)
+    for case_ in [("hover", "null"), ("definition", "[]"), ("completion", "[]"), ("formatting", "[]")] {
+        local (method, empty) = *case_
+        tell(&server, 9, format("textDocument/{}", method).asStr(), "{\"textDocument\":{\"uri\":\"file:///no.xl\"},\"position\":{\"line\":0,\"character\":0}}")
+        assert!(server.client.sent.last().equals(format("{{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}}", empty).asStr()))
+    }
+    assert!(system.count() == 0)
+}
+
+@test fn aProjectLivesFromItsFirstFileToItsLast() {
+    local system = FakeSystem()
+    system.put("/a/xlang.toml", "a")
+    system.put("/b/xlang.toml", "b")
+    local server = Server(system, true)
+    openFile(&server, "file:///a/src/x.xl")
+    openFile(&server, "file:///a/src/y.xl")
+    assert!(server.projects.length() == 1 && system.count() == 1)
+    openFile(&server, "file:///b/z.xl")
+    openFile(&server, "file:///tmp/one.xl")
+    openFile(&server, "file:///else/two.xl")
+    // The two files outside a project share one.
+    assert!(server.projects.length() == 3 && system.count() == 3)
+    closeFile(&server, "file:///a/src/x.xl")
+    assert!(server.projects.length() == 3 && !system.process(1).dismissed)
+    closeFile(&server, "file:///a/src/y.xl")
+    assert!(server.projects.length() == 2 && system.process(1).dismissed)
+    tell(&server, 1, "shutdown", "null")
+    assert!(system.process(2).dismissed && system.process(3).dismissed)
+}
+
+@test fn aFileMovesToANewProject() {
+    local system = FakeSystem()
+    local server = Server(system, true)
+    openFile(&server, "file:///a/x.xl")
+    assert!((*server.projects.first()).dir.length() == 0)
+    system.put("/a/xlang.toml", "a")
+    system.time += WATCH
+    server.tick()
+    assert!(server.projects.length() == 1 && (*server.projects.first()).dir.equals("/a"))
+}
+
+@test fn theFormatterRunsBesideTheLoop() {
+    local system = FakeSystem()
+    local server = Server(system, true)
+    openFile(&server, "untitled:one")
+    assert!(server.projects.isEmpty())
+    tell(&server, 3, "textDocument/formatting", "{\"textDocument\":{\"uri\":\"untitled:one\"}}")
+    assert!(server.client.sent.isEmpty() && system.taken(1).equals("a") && system.process(1).inputEnded)
+    server.event(&Event.Output(1, String("b\n")))
+    server.event(&Event.Ended(1, endedWell()))
+    assert!(server.client.sent.last().contains("\"end\":{\"line\":0,\"character\":1}},\"newText\":\"b\\n\"}]"))
+    tell(&server, 4, "textDocument/formatting", "{\"textDocument\":{\"uri\":\"untitled:one\"}}")
+    tell(&server, 0, "$/cancelRequest", "{\"id\":4}")
+    assert!(system.process(2).dismissed && server.client.sent.last().contains("\"id\":4,\"error\":{\"code\":-32800"))
+}
+
+@test fn theLastChangeOfAMessageCounts() {
+    local system = FakeSystem()
+    local server = Server(system, true)
+    openFile(&server, "file:///x.xl")
+    tell(&server, 0, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///x.xl\",\"version\":5},\"contentChanges\":[{\"text\":\"b\"},{\"text\":\"c\"}]}")
+    local doc = server.docs.find(&String("/x.xl")).unwrap()
+    assert!(doc.version == 5 && doc.text.equals("c"))
+}
+#endif

@@ -1,0 +1,83 @@
+// life: the server and its compiler processes when something goes wrong: the compiler is killed, it is too old, the
+// client closes its pipe, or the server itself is killed.
+//
+// `$XL_LSP_OLD_XLC` names a compiler without `--serve`; without it this program stands in for one.
+from "std" import String, println, format
+from "std/os/args" import fromArgv
+from "std/os/env" import get
+from "std/os/process" import executable
+from "github.com/hasirciogluhq/xl-lsp/server" import serve
+from "editor" import Editor, Toolchain, isGone, end
+
+const GOOD: str = "@entry fn main() -> i32 {\n    return 0\n}\n"
+const BAD: str = "@entry fn main() -> i32 {\n    return y\n}\n"
+
+/// The compiler ends under the editor and comes back with the open text.
+fn killed(toolchain: *Toolchain) -> bool {
+    local e = Editor("killed")
+    e.start(&toolchain.xlc, &toolchain.std)
+    e.open("main.xl", BAD)
+    e.shows("main.xl", "unknown name `y`")
+    local first = e.compilers()
+    if first.isEmpty() {
+        println("the compiler is not killed: this system does not tell its process")
+    } else {
+        end(*first.first())
+        e.change("main.xl", GOOD)
+        e.shows("main.xl", "\"diagnostics\":[]")
+        e.expect("hover", &e.ask("hover", "main.xl", 0, 11), "fn main() -> i32")
+        local second = e.compilers()
+        e.check("another process runs", second.length() == 1 && *second.first() != *first.first())
+        // The server is killed too: the end of its pipes ends the compiler.
+        e.server.kill()
+        e.server.wait()
+        e.check("the compiler ends with the server", isGone(*second.first()))
+    }
+    return e.failed
+}
+
+/// The client closes its pipe without a word.
+fn left(toolchain: *Toolchain) -> bool {
+    local e = Editor("left")
+    e.start(&toolchain.xlc, &toolchain.std)
+    e.open("main.xl", GOOD)
+    e.shows("main.xl", "\"diagnostics\":[]")
+    local running = e.compilers()
+    e.check("the server ends with 1", e.server.wait().code == 1)
+    for pid in running { e.check("the compiler ends with the client", isGone(*pid)) }
+    return e.failed
+}
+
+/// The compiler cannot serve: the user is told once, and formatting works.
+fn old(toolchain: *Toolchain) -> bool {
+    local e = Editor("old")
+    e.start(&get(&String("XL_LSP_OLD_XLC")).unwrapOr(executable().unwrap()), &toolchain.std)
+    e.open("main.xl", BAD)
+    e.expect("an older compiler", &e.until("window/showMessage"), "newer than v1.0.0-rc.22")
+    e.expect("hover", &e.ask("hover", "main.xl", 0, 11), "\"result\":null")
+    e.change("main.xl", "@entry fn main() -> i32 {\n  return 0\n}\n")
+    e.request("textDocument/formatting", format("{{\"textDocument\":{{\"uri\":\"{}\"}}}}", &e.uri("main.xl")).asStr())
+    local reply = e.next()
+    e.expect("formatting is the next message", &reply, "\"newText\":\"@entry fn main() -> i32 {\\n    return 0")
+    e.check("the exit code is 0", e.shutdown() == 0)
+    return e.failed
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local args = fromArgv(argc, argv)
+    if args.length() > 1 {
+        if args.get(1).equals("serve") { return serve() }
+        println("  --query KIND")
+        return 0
+    }
+    local toolchain = Toolchain()
+    local failed = old(&toolchain)
+    if toolchain.serves() {
+        failed = killed(&toolchain) || failed
+        failed = left(&toolchain) || failed
+    } else {
+        println("e2e/life in part: the compiler has no --serve")
+    }
+    println("e2e/life {}", failed ? "failed" : "ok")
+    return failed ? 1 : 0
+}

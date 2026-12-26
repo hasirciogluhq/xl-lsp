@@ -1,0 +1,134 @@
+// serve: the lines of `xlc --serve`: writing the requests, and taking the answers apart.
+// https://github.com/hasirciogluhq/xlc/blob/main/docs/serve.md
+from "std" import String, Vec, JsonWriter, jsonPointerGet, jsonMembers, toI64, toU64, assert
+from "github.com/hasirciogluhq/xl-jsonrpc" import Message
+from "take" import take
+
+/// The line of the request `kind` about the file `path`, up to the members only some requests have.
+fn begin(kind: str, id: u64, path: *String) -> JsonWriter {
+    local w = JsonWriter()
+    w.beginObject()
+    if id != 0 {
+        w.key("id")
+        w.valueInt(id as i64)
+    }
+    w.key("request")
+    w.valueString(kind)
+    if path.length() != 0 {
+        w.key("path")
+        w.valueString(path.asStr())
+    }
+    return w
+}
+
+fn end(w: *JsonWriter) -> String {
+    w.endObject()
+    local line = w.out.clone()
+    line.push(b'\n')
+    return line
+}
+
+/// `kind` is `open` or `change`.
+export fn textLine(kind: str, path: *String, version: i64, text: *String) -> String {
+    local w = begin(kind, 0, path)
+    w.key("version")
+    w.valueInt(version)
+    w.key("text")
+    w.valueString(text.asStr())
+    return end(&w)
+}
+
+export fn closeLine(path: *String) -> String { return end(&begin("close", 0, path)) }
+
+export fn checkLine(id: u64, path: *String) -> String { return end(&begin("check", id, path)) }
+
+/// `kind` is `symbol` or `complete`; both numbers count from 1, the column in bytes.
+export fn placeLine(kind: str, id: u64, path: *String, line: u64, column: u64) -> String {
+    local w = begin(kind, id, path)
+    w.key("line")
+    w.valueInt(line as i64)
+    w.key("column")
+    w.valueInt(column as i64)
+    return end(&w)
+}
+
+export fn cancelLine(id: u64) -> String {
+    local w = begin("cancel", 0, &String())
+    w.key("cancels")
+    w.valueInt(id as i64)
+    return end(&w)
+}
+
+export fn shutdownLine() -> String { return String("{\"id\":\"end\",\"request\":\"shutdown\"}\n") }
+
+@test fn eachRequestIsOneLine() {
+    local path = String("/p/a \"b\".xl")
+    assert!(textLine("open", &path, 3, &String("a\nb")).equals("{\"request\":\"open\",\"path\":\"/p/a \\\"b\\\".xl\",\"version\":3,\"text\":\"a\\nb\"}\n"))
+    assert!(checkLine(7, &String("/m.xl")).equals("{\"id\":7,\"request\":\"check\",\"path\":\"/m.xl\"}\n"))
+    assert!(placeLine("symbol", 8, &String("/m.xl"), 1, 2).equals("{\"id\":8,\"request\":\"symbol\",\"path\":\"/m.xl\",\"line\":1,\"column\":2}\n"))
+    assert!(closeLine(&String("/m.xl")).equals("{\"request\":\"close\",\"path\":\"/m.xl\"}\n"))
+    assert!(cancelLine(8).equals("{\"request\":\"cancel\",\"cancels\":8}\n"))
+}
+
+/// The number at `ptr`, 0 when there is none.
+export fn number(m: *Message, ptr: str) -> u64 {
+    local n: u64 = 0
+    local text = m.raw(ptr)
+    toU64(&text, &n)
+    return n
+}
+
+/// The integer at `ptr`, 0 when there is none.
+export fn integer(m: *Message, ptr: str) -> i64 {
+    local n: i64 = 0
+    local text = m.raw(ptr)
+    toI64(&text, &n)
+    return n
+}
+
+/// The elements of the array at `ptr`, each taken apart once: a pointer into a long answer reads it from the start.
+export fn elements(m: *Message, ptr: str) -> Vec<Message> {
+    local out = Vec<Message>()
+    local array = jsonPointerGet(&m.text, &String(ptr))
+    if array.end == array.at || m.text.at(array.at) != b'[' { return out }
+    for item in jsonMembers(&m.text, array.at) { out.push(Message(m.text.slice(item.at, item.end - item.at))) }
+    return out
+}
+
+@test fn theElementsOfAnArrayAreMessages() {
+    local m = Message(String("{\"rows\":[{\"name\":\"a\"},{\"name\":\"b\",\"line\":4}],\"version\":-2}"))
+    local rows = elements(&m, "/rows")
+    assert!(rows.length() == 2 && rows.get(1).string("/name").equals("b") && number(rows.get(1), "/line") == 4)
+    assert!(elements(&m, "/files").isEmpty() && elements(&m, "/version").isEmpty())
+    assert!(integer(&m, "/version") == -2 && integer(&m, "/none") == 0)
+}
+
+/// Cuts output that comes in pieces into lines.
+export class LineCutter {
+    rest: String    ///< what no line was made of yet
+
+    /// Takes a piece and returns the lines that are whole now, without their ends.
+    fn add(self, piece: *String) -> Vec<String> {
+        local out = Vec<String>()
+        // Only the piece can hold an end: a long line that comes in many pieces is not searched again.
+        local start: usize = 0
+        for c, i in piece.asStr() {
+            if c != b'\n' { continue }
+            self.rest.append(piece.asStr()[start..i])
+            if self.rest.endsWith("\r") { self.rest = self.rest.slice(0, self.rest.length() - 1) }
+            out.push(take(&self.rest, String()))
+            start = i + 1
+        }
+        self.rest.append(piece.asStr()[start..])
+        return out
+    }
+}
+
+@test fn piecesBecomeLines() {
+    local cutter = LineCutter()
+    assert!(cutter.add(&String("on")).isEmpty())
+    local lines = cutter.add(&String("e\r\n\ntw"))
+    assert!(lines.length() == 2 && lines.get(0).equals("one") && lines.get(1).length() == 0)
+    lines = cutter.add(&String("o\n"))
+    assert!(lines.length() == 1 && lines.get(0).equals("two"))
+}

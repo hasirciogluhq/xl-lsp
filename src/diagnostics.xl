@@ -1,56 +1,63 @@
-// diagnostics: `xlc --diag-format json --context 0` output to LSP `Diagnostic` objects.
+// diagnostics: the diagnostics of an answer of the compiler as LSP `Diagnostic` objects.
 //
-// xlc writes one JSON object per line on stderr: `code`, `severity` (error|warning), `suppressed`,
-// `message`, `labels[]` (`file`, 1-based `line`/`column`, exclusive `endLine`/`endColumn`, `text`),
-// `notes[]`, `detail`, `reason`, `fix`. LSP positions are 0-based; the column counts bytes,
-// which positions.xl turns into what the client counts.
+// A diagnostic of xlc has `code`, `severity` (error|warning), `suppressed`, `message`, `labels[]` (1-based
+// `line`/`column`, exclusive `endLine`/`endColumn`, `text`), `detail`, `reason` and `fix`. LSP positions are
+// 0-based; the column counts bytes, which positions.xl turns into what the client counts.
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#diagnostic
-from "std" import String, Vec, JsonWriter, toU64, join, format
+from "std" import String, Vec, Option, JsonWriter, format
 from "github.com/hasirciogluhq/xl-jsonrpc" import Message
 from "positions" import Columns
+from "serve" import elements, integer, number
+#if test
+from "std" import assert
+from "documents" import Documents
+from "system" import FakeSystem
+#endif
 
-/// The diagnostics of one file, each a JSON object.
-export class FileDiagnostics {
+/// What a check found in one file.
+export struct FileDiagnostics {
     path: String
-    items: Vec<String>
+    version: Option<i64>    ///< of the text that was read; None for a file that was not open
+    items: Vec<String>      ///< `Diagnostic` objects
 }
 
-/// The LSP diagnostics in the compiler output `out`, grouped by file. A relative label path is
-/// taken from `dir` (the directory the compiler ran in); a diagnostic without a label goes to
-/// `root` at its first line.
-export fn convert(out: *String, dir: *String, root: *String, columns: *Columns) -> Vec<FileDiagnostics> {
-    local files = Vec<FileDiagnostics>()
-    for line in out.lines() {
-        if !line.startsWith("{") { continue }
-        local d = Message(line.clone())
-        if d.raw("/suppressed").equals("true") { continue }
-        local file = d.string("/labels/0/file")
-        local path = file.length() == 0 ? root.clone() : absolute(&file, dir)
-        local item = diagnostic(&d, &path, columns)
-        local slot = -1 as i64
-        for f, i in files {
-            if f.path.equals(&path) { slot = i as i64 }
+/// The files the answer to a `check` names.
+export fn filesOf(answer: *Message, columns: *Columns) -> Vec<FileDiagnostics> {
+    local out = Vec<FileDiagnostics>()
+    for file in elements(answer, "/files") {
+        local path = file.string("/path")
+        local items = Vec<String>()
+        for d in elements(file, "/diagnostics") {
+            if !d.raw("/suppressed").equals("true") { items.push(diagnostic(d, &path, columns)) }
         }
-        if slot < 0 {
-            local f = FileDiagnostics()
-            f.path = path
-            files.push(f)
-            slot = (files.length() - 1) as i64
-        }
-        files.get(slot as usize).items.push(item)
+        local version: Option<i64> = Option.None
+        if file.raw("/version").length() != 0 { version = Option.Some(integer(file, "/version")) }
+        out.push(FileDiagnostics { path: path, version: version, items: items })
     }
-    return files
-}
-
-/// The `diagnostics` array of `publishDiagnostics` for one file.
-export fn array(items: *Vec<String>) -> String {
-    local out = String("[")
-    out.append(join(items, ","))
-    out.push(b']')
     return out
 }
 
-/// One xlc diagnostic line, of the file `path`, as an LSP `Diagnostic`.
+#if test
+@test fn everyFileOfAnAnswerIsThere() {
+    local answer = Message(String("""
+        {"id":1,"path":"/p/m.xl","version":4,"files":[
+        {"path":"/p/m.xl","version":4,"diagnostics":[
+          {"code":"E0706","severity":"error","suppressed":false,"message":"unknown name `y`","labels":[{"file":"/p/m.xl","line":3,"column":10,"endLine":3,"endColumn":11,"text":"not found"}],"notes":[],"detail":"","reason":"","fix":"declare it"},
+          {"code":"W0401","severity":"warning","suppressed":true,"message":"x","labels":[]}]},
+        {"path":"/lib/o.xl","diagnostics":[]}]}
+        """))
+    local system = FakeSystem()
+    local docs = Documents()
+    local files = filesOf(&answer, &Columns(true, &docs, system))
+    assert!(files.length() == 2)
+    local first = files.get(0)
+    assert!(first.path.equals("/p/m.xl") && first.version.unwrapOr(0) == 4 && first.items.length() == 1)
+    assert!(first.items.get(0).equals("{\"range\":{\"start\":{\"line\":2,\"character\":9},\"end\":{\"line\":2,\"character\":10}},\"severity\":1,\"code\":\"E0706\",\"source\":\"xlc\",\"message\":\"unknown name `y`\\nnot found\\nfix: declare it\"}"))
+    assert!(files.get(1).version.isNone() && files.get(1).items.isEmpty())
+}
+#endif
+
+/// A diagnostic of the compiler in the file `path` as an LSP `Diagnostic`.
 fn diagnostic(d: *Message, path: *String, columns: *Columns) -> String {
     local message = d.string("/message")
     local label = d.string("/labels/0/text")
@@ -77,26 +84,9 @@ fn diagnostic(d: *Message, path: *String, columns: *Columns) -> String {
     return w.out.clone()
 }
 
-/// The number at `ptr`, 0 when there is none.
-export fn number(d: *Message, ptr: str) -> u64 {
-    local n: u64 = 0
-    local t = d.raw(ptr)
-    toU64(&t, &n)
-    return n
-}
-
 /// Appends `\nname: value` of the compiler's `name` block when it is not empty.
 fn block(message: *String, d: *Message, name: str) {
     local ptr = format("/{}", name)
     local value = d.string(ptr.asStr())
     if value.length() != 0 { message.append(format("\n{}: {}", name, &value)) }
-}
-
-/// `file` when it is absolute (`/x`, `C:\x`, `C:/x`), else `dir/file`.
-export fn absolute(file: *String, dir: *String) -> String {
-    if file.startsWith("/") || (file.length() >= 2 && file.at(1) == b':') { return file.clone() }
-    local out = dir.clone()
-    out.push(b'/')
-    out.append(file)
-    return out
 }

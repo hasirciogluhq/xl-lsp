@@ -1,0 +1,15 @@
+// take: moves a value out of a field, which the language allows only when something else is put there.
+from "std" import String, assert
+
+/// Gives what is in `place` and leaves `next` there.
+export fn take<T>(place: *T, next: T) -> T {
+    local value = __builtin_read(place)
+    __builtin_write(place, next)
+    return value
+}
+
+@test fn theOldValueComesOut() {
+    local text = String("old")
+    local old = take(&text, String("new"))
+    assert!(old.equals("old") && text.equals("new"))
+}
