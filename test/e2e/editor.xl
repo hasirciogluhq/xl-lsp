@@ -3,12 +3,13 @@
 //
 // The test program starts itself with the argument `serve` as the server. The compiler and the stdlib are those that
 // `xl env --json` (or `$XLC` with `$XLANG_STD`) names outside; the tests need a compiler with `--serve`.
-from "std" import String, Vec, Option, println, format, sleepMs, threadStart, trim, toI64
+from "std" import String, Vec, Option, println, format, sleepMs, threadStart, replaceAll, toI64
 from "std/io/fs" import fsWrite
 from "std/io/files" import makeDirAll, removeAll
 from "std/os/env" import get
 from "std/os/process" import Command, Stdio, executable, id, exists, kill
 from "github.com/hasirciogluhq/xl-jsonrpc" import Message, readMessage, writeMessage, quote
+from "github.com/hasirciogluhq/xl-lsp/uri" import pathToUri
 
 /// After so many milliseconds a test program has failed.
 const LIMIT: u64 = 120000
@@ -45,7 +46,7 @@ export class Editor {
 
     /// `name` tells the directories of the tests apart.
     fn init(self, name: str) {
-        self.dir = format("/tmp/xl-lsp-e2e-{}-{}", name, id())
+        self.dir = format("{}/xl-lsp-e2e-{}-{}", &temporary(), name, id())
         makeDirAll(&self.dir)
         self.server = Command(executable().unwrap())
     }
@@ -74,7 +75,7 @@ export class Editor {
 
     fn path(self, name: str) -> String { return format("{}/{}", &self.dir, name) }
 
-    fn uri(self, name: str) -> String { return format("file://{}/{}", &self.dir, name) }
+    fn uri(self, name: str) -> String { return pathToUri(&self.path(name)) }
 
     /// Writes a file of the test, with its directory.
     fn write(self, name: str, text: str) {
@@ -197,6 +198,15 @@ export class Editor {
         println("e2e/{} {}", name, self.failed ? "failed" : "ok")
         return self.failed ? 1 : 0
     }
+}
+
+/// The directory for files nobody keeps, with `/` as separator.
+fn temporary() -> String {
+#if os == "windows"
+    return replaceAll(get(&String("TEMP")).unwrapOr(String("C:/Windows/Temp")).asStr(), "\\", "/")
+#else
+    return String("/tmp")
+#endif
 }
 
 /// Ends the program; the server sees its pipe close and ends too.
