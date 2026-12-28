@@ -16,7 +16,8 @@ and never reimplements the type system.
 | Feature | How |
 | --- | --- |
 | Diagnostics while typing | On open, change and save (`check`). Errors in imported files are published for those files, and taken back when they are gone. The `detail`, `reason` and `fix` text of a diagnostic is part of its message. |
-| Hover | The declaration, its type and its doc comment (`symbol`). |
+| Hover | The declaration, its type and its doc comment (`symbol`). The value of a constant or an enum member, and size, alignment, padding and offset of a type or a field. |
+| Inlay hints | Inferred types, constant values, parameter names and layouts (`hints`). Settings below. |
 | Go to definition | Names, members, methods, overloads, imports and modules, in the program, its packages and the stdlib (`symbol`). |
 | Completion | Members after `.`, names in scope, types, fields of a struct literal, enum members, macros, attributes and their parameters, names of an import; also in unfinished code (`complete`). |
 | Progress | While the compiler prepares the stdlib and the packages, for a client with `window.workDoneProgress`. |
@@ -27,7 +28,20 @@ and never reimplements the type system.
 
 Everything but formatting needs an `xlc` with `--serve`, which is **newer than
 v1.0.0-rc.22**. With an older one the server says so once, and only formatting
-works.
+works. Computed values, layouts and inlay hints need a newer `xlc` still; one
+without them gives no hints and hovers without those lines.
+
+## Settings
+
+`initializationOptions.inlayHints`, read once at `initialize`. A value the
+server does not know means the default.
+
+| Setting | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `types` | `true`, `false` | `true` | Inferred types |
+| `values` | `true`, `false` | `true` | Constant values |
+| `parameters` | `true`, `false` | `true` | Parameter names at a call |
+| `layout` | `"c"`, `"all"`, `"off"` | `"c"` | Size, alignment, padding and offset: of `@repr(c)` types, of all types, or of none |
 
 ## The compiler process
 
@@ -91,6 +105,7 @@ vim.lsp.enable('xl_lsp')
 | `src/diagnostics.xl` | xlc JSON diagnostics to LSP diagnostics |
 | `src/progress.xl` | Progress events to work done progress |
 | `src/semantic.xl` | Rows of the compiler to hovers, locations and completion items |
+| `src/hints.xl` | Hints of the compiler to inlay hints, and their settings |
 | `src/positions.xl` | Byte columns to UTF-16 columns and back |
 | `src/uri.xl` | `file:` URIs to paths and back |
 | `src/take.xl` | Moves a value out of a field |

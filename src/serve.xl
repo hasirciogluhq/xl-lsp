@@ -52,6 +52,16 @@ export fn placeLine(kind: str, id: u64, path: *String, line: u64, column: u64) -
     return end(&w)
 }
 
+/// The hints of the lines `line` to `endLine` of a file, both counted from 1 and inclusive.
+export fn hintsLine(id: u64, path: *String, line: u64, endLine: u64) -> String {
+    local w = begin("hints", id, path)
+    w.key("line")
+    w.valueInt(line as i64)
+    w.key("endLine")
+    w.valueInt(endLine as i64)
+    return end(&w)
+}
+
 export fn cancelLine(id: u64) -> String {
     local w = begin("cancel", 0, &String())
     w.key("cancels")
@@ -66,6 +76,7 @@ export fn shutdownLine() -> String { return String("{\"id\":\"end\",\"request\":
     assert!(textLine("open", &path, 3, &String("a\nb")).equals("{\"request\":\"open\",\"path\":\"/p/a \\\"b\\\".xl\",\"version\":3,\"text\":\"a\\nb\"}\n"))
     assert!(checkLine(7, &String("/m.xl")).equals("{\"id\":7,\"request\":\"check\",\"path\":\"/m.xl\"}\n"))
     assert!(placeLine("symbol", 8, &String("/m.xl"), 1, 2).equals("{\"id\":8,\"request\":\"symbol\",\"path\":\"/m.xl\",\"line\":1,\"column\":2}\n"))
+    assert!(hintsLine(9, &String("/m.xl"), 1, 40).equals("{\"id\":9,\"request\":\"hints\",\"path\":\"/m.xl\",\"line\":1,\"endLine\":40}\n"))
     assert!(closeLine(&String("/m.xl")).equals("{\"request\":\"close\",\"path\":\"/m.xl\"}\n"))
     assert!(cancelLine(8).equals("{\"request\":\"cancel\",\"cancels\":8}\n"))
 }

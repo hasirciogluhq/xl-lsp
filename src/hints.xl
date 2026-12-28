@@ -1,0 +1,170 @@
+// hints: the hints of a `hints` answer as LSP inlay hints, and which of them the client wants.
+//
+// A hint has `kind` (type, value, parameter or layout), the place it stands before (1-based `line`/`column`, bytes)
+// and `text`; a layout hint has the `repr` of its type too.
+// https://github.com/hasirciogluhq/xlc/blob/main/docs/serve.md
+// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_inlayHint
+from "std" import String, Vec, JsonWriter, format, assert
+from "github.com/hasirciogluhq/xl-jsonrpc" import Message
+from "positions" import Columns
+from "serve" import number
+#if test
+from "documents" import Documents
+from "system" import FakeSystem
+from "serve" import elements
+#endif
+
+/// Which layout hints are shown.
+export enum LayoutHints {
+    ReprC   ///< those of `@repr(c)` types
+    All
+    Off
+}
+
+/// `initializationOptions.inlayHints`.
+export struct HintSettings {
+    types: bool
+    values: bool
+    parameters: bool
+    layout: LayoutHints
+}
+
+/// The settings of an `initialize` request. What it does not say, or says in an unknown way, is the default: everything,
+/// and the layout of `@repr(c)` types only.
+export fn settingsOf(initialize: *Message) -> HintSettings {
+    local layout = initialize.string("/params/initializationOptions/inlayHints/layout")
+    local shown = LayoutHints.ReprC
+    if layout.equals("all") {
+        shown = LayoutHints.All
+    } else if layout.equals("off") {
+        shown = LayoutHints.Off
+    }
+    return HintSettings {
+        types: !initialize.raw("/params/initializationOptions/inlayHints/types").equals("false"),
+        values: !initialize.raw("/params/initializationOptions/inlayHints/values").equals("false"),
+        parameters: !initialize.raw("/params/initializationOptions/inlayHints/parameters").equals("false"),
+        layout: shown,
+    }
+}
+
+#if test
+fn settingsWith(inlayHints: str) -> HintSettings {
+    return settingsOf(&Message(format("{{\"params\":{{\"initializationOptions\":{{\"inlayHints\":{}}}}}}}", inlayHints)))
+}
+
+fn isReprC(layout: LayoutHints) -> bool {
+    switch layout {
+        case LayoutHints.ReprC { return true }
+        case LayoutHints.All, LayoutHints.Off { return false }
+    }
+}
+
+@test fn everySettingHasADefault() {
+    for given in ["{}", "null", "{\"types\":1,\"values\":\"no\",\"parameters\":null,\"layout\":\"some\"}"] {
+        local s = settingsWith(*given)
+        assert!(s.types && s.values && s.parameters && isReprC(s.layout))
+    }
+}
+
+@test fn aSettingTurnsItsKindOff() {
+    local types = settingsWith("{\"types\":false}")
+    assert!(!types.types && types.values && types.parameters)
+    local values = settingsWith("{\"values\":false}")
+    assert!(values.types && !values.values && values.parameters)
+    local parameters = settingsWith("{\"parameters\":false}")
+    assert!(parameters.types && parameters.values && !parameters.parameters)
+}
+#endif
+
+/// Whether the client wants the hint `row` of the kind `kind`; not one of a kind this server does not know.
+fn isWanted(settings: *HintSettings, kind: str, row: *Message) -> bool {
+    switch kind {
+        case "type" { return settings.types }
+        case "value" { return settings.values }
+        case "parameter" { return settings.parameters }
+        case "layout" {
+            switch settings.layout {
+                case LayoutHints.ReprC { return row.string("/repr").equals("c") }
+                case LayoutHints.All { return true }
+                case LayoutHints.Off { return false }
+            }
+        }
+        default { return false }
+    }
+}
+
+/// The `InlayHint[]` of the hints of the file `path` that the client wants.
+export fn inlayHints(list: *Vec<Message>, settings: *HintSettings, path: *String, columns: *Columns) -> String {
+    local w = JsonWriter()
+    w.beginArray()
+    for row in list {
+        local kind = row.string("/kind")
+        if !isWanted(settings, kind.asStr(), row) { continue }
+        w.beginObject()
+        columns.write(&w, "position", path, number(row, "/line"), number(row, "/column"))
+        w.key("label")
+        w.valueString(row.string("/text").asStr())
+        // `InlayHintKind` has none for a value and a layout.
+        switch kind.asStr() {
+            case "type" {
+                w.key("kind")
+                w.valueInt(1)
+            }
+            case "parameter" {
+                w.key("kind")
+                w.valueInt(2)
+                w.key("paddingRight")
+                w.valueBool(true)
+            }
+            default {
+                w.key("paddingLeft")
+                w.valueBool(true)
+            }
+        }
+        w.endObject()
+    }
+    w.endArray()
+    return w.out.clone()
+}
+
+#if test
+/// The inlay hints of `list` for the text `text` of `/p/m.xl`, with the settings `given`.
+fn shownHints(list: str, given: str, text: str, utf8: bool) -> String {
+    local system = FakeSystem()
+    local docs = Documents()
+    local path = String("/p/m.xl")
+    docs.put(&String("file:///p/m.xl"), &path, 1, String(text))
+    local rows = elements(&Message(format("{{\"hints\":[{}]}}", list)), "/hints")
+    local settings = settingsWith(given)
+    return inlayHints(&rows, &settings, &path, &Columns(utf8, &docs, system))
+}
+
+@test fn aHintStandsWhereTheClientCounts() {
+    // é is 2 bytes and 1 unit: byte column 4 is after 2 units.
+    local hint = "{\"kind\":\"type\",\"line\":2,\"column\":4,\"text\":\": i32\"}"
+    assert!(shownHints(hint, "{}", "a\néb\n", false).equals("[{\"position\":{\"line\":1,\"character\":2},\"label\":\": i32\",\"kind\":1}]"))
+    assert!(shownHints(hint, "{}", "a\néb\n", true).contains("\"character\":3"))
+}
+
+@test fn eachKindHasItsMarks() {
+    local list = "{\"kind\":\"value\",\"line\":1,\"column\":1,\"text\":\"= 3\"},{\"kind\":\"parameter\",\"line\":1,\"column\":2,\"text\":\"by:\"},{\"kind\":\"layout\",\"line\":1,\"column\":3,\"text\":\"size 8\",\"repr\":\"c\"},{\"kind\":\"later\",\"line\":1,\"column\":1,\"text\":\"x\"}"
+    assert!(shownHints(list, "{}", "abc", false).equals("[{\"position\":{\"line\":0,\"character\":0},\"label\":\"= 3\",\"paddingLeft\":true},{\"position\":{\"line\":0,\"character\":1},\"label\":\"by:\",\"kind\":2,\"paddingRight\":true},{\"position\":{\"line\":0,\"character\":2},\"label\":\"size 8\",\"paddingLeft\":true}]"))
+    assert!(shownHints("", "{}", "abc", false).equals("[]"))
+}
+
+@test fn onlyTheWantedHintsAreShown() {
+    local list = "{\"kind\":\"type\",\"line\":1,\"column\":1,\"text\":\"T\"},{\"kind\":\"value\",\"line\":1,\"column\":1,\"text\":\"V\"},{\"kind\":\"parameter\",\"line\":1,\"column\":1,\"text\":\"P\"},{\"kind\":\"layout\",\"line\":1,\"column\":1,\"text\":\"C\",\"repr\":\"c\"},{\"kind\":\"layout\",\"line\":1,\"column\":1,\"text\":\"X\",\"repr\":\"xl\"}"
+    local labels = |given: str| {
+        local out = String()
+        for row in elements(&Message(format("{{\"all\":{}}}", &shownHints(list, given, "a", false))), "/all") { out.append(row.string("/label")) }
+        return out
+    }
+    assert!(labels("{}").equals("TVPC"))
+    assert!(labels("{\"types\":false}").equals("VPC"))
+    assert!(labels("{\"values\":false}").equals("TPC"))
+    assert!(labels("{\"parameters\":false}").equals("TVC"))
+    assert!(labels("{\"layout\":\"all\"}").equals("TVPCX"))
+    assert!(labels("{\"layout\":\"off\"}").equals("TVP"))
+    assert!(labels("{\"layout\":\"c\"}").equals("TVPC"))
+}
+#endif

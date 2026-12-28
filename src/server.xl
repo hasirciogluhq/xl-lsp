@@ -4,6 +4,7 @@
 //   textDocument/didOpen, didChange, didClose    the open documents (full text sync), given on to their project
 //   textDocument/didSave                         a check at once
 //   textDocument/hover, definition, completion   asked of the project of the file (project.xl)
+//   textDocument/inlayHint                       asked of it too
 //   textDocument/formatting                      `xl fmt --stdin` over the open text
 //   $/cancelRequest                              given on to who works at the request
 // The loop waits for the client and for the processes at once, and for neither alone: a message is handled without
@@ -18,6 +19,7 @@ from "children" import Children
 from "client" import Client, CONTENT_MODIFIED, REQUEST_CANCELLED
 from "documents" import Documents
 from "findings" import Findings
+from "hints" import settingsOf
 from "positions" import endOf
 from "project" import Project, Compilers, Wanted, Edit, nothing
 from "serve" import elements, integer, number
@@ -129,6 +131,7 @@ export class Server {
             case "initialize" {
                 self.client.utf8 = msg.raw("/params/capabilities/general/positionEncodings").contains("\"utf-8\"")
                 self.client.progress = msg.raw("/params/capabilities/window/workDoneProgress").equals("true")
+                self.client.hints = settingsOf(msg)
                 self.client.reply(id, &capabilities(self.client.utf8))
             }
             case "shutdown" {
@@ -136,9 +139,10 @@ export class Server {
                 for p in self.projects { (*p).stop() }
                 self.client.reply(id, &String("null"))
             }
-            case "textDocument/hover" { self.ask(msg, Wanted.Hover) }
-            case "textDocument/definition" { self.ask(msg, Wanted.Definition) }
-            case "textDocument/completion" { self.ask(msg, Wanted.Completion) }
+            case "textDocument/hover" { self.ask(msg, Wanted.Hover, "/params/position") }
+            case "textDocument/definition" { self.ask(msg, Wanted.Definition, "/params/position") }
+            case "textDocument/completion" { self.ask(msg, Wanted.Completion, "/params/position") }
+            case "textDocument/inlayHint" { self.ask(msg, Wanted.Hints(number(msg, "/params/range/end/line")), "/params/range/start") }
             case "textDocument/formatting" { self.format(id, &keyOf(&msg.string("/params/textDocument/uri"))) }
             default { self.client.refuse(id, METHOD_NOT_FOUND, format("unhandled method {}", &msg.method).asStr()) }
         }
@@ -199,10 +203,15 @@ export class Server {
 
     // ---- the requests ----
 
-    fn ask(self, msg: *Message, what: Wanted) {
+    /// Asks about the place that `msg` has at `place`.
+    fn ask(self, msg: *Message, what: Wanted, place: str) {
         local path = keyOf(&msg.string("/params/textDocument/uri"))
         switch self.homeOf(&path) {
-            case Option.Some(p) { p.ask(&msg.id, what, &path, number(msg, "/params/position/line"), number(msg, "/params/position/character")) }
+            case Option.Some(p) {
+                local line = number(msg, format("{}/line", place).asStr())
+                local character = number(msg, format("{}/character", place).asStr())
+                p.ask(&msg.id, what, &path, line, character)
+            }
             case Option.None { self.client.reply(&msg.id, &nothing(what)) }
         }
     }
@@ -316,7 +325,7 @@ fn keyOf(uri: *String) -> String {
 /// The `InitializeResult`.
 fn capabilities(utf8: bool) -> String {
     local encoding = utf8 ? "\"positionEncoding\":\"utf-8\"," : ""
-    return format("{{\"capabilities\":{{{}\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"xl-lsp\",\"version\":\"{}\"}}}}",
+    return format("{{\"capabilities\":{{{}\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"xl-lsp\",\"version\":\"{}\"}}}}",
         encoding, VERSION)
 }
 
@@ -362,7 +371,7 @@ fn closeFile(server: *Server, uri: str) {
 @test fn aDocumentThatIsNotOpenHasNoAnswer() {
     local system = FakeSystem()
     local server = Server(system, true)
-    for case_ in [("hover", "null"), ("definition", "[]"), ("completion", "[]"), ("formatting", "[]")] {
+    for case_ in [("hover", "null"), ("definition", "[]"), ("completion", "[]"), ("inlayHint", "[]"), ("formatting", "[]")] {
         local (method, empty) = *case_
         tell(&server, 9, format("textDocument/{}", method).asStr(), "{\"textDocument\":{\"uri\":\"file:///no.xl\"},\"position\":{\"line\":0,\"character\":0}}")
         assert!(server.client.sent.last().equals(format("{{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}}", empty).asStr()))
@@ -400,6 +409,21 @@ fn closeFile(server: *Server, uri: str) {
     system.time += WATCH
     server.tick()
     assert!(server.projects.length() == 1 && (*server.projects.first()).dir.equals("/a"))
+}
+
+@test fn inlayHintsAreAskedForTheLinesOfTheRange() {
+    local system = FakeSystem()
+    system.put("/x/xlc", "built")
+    local server = Server(system, true)
+    tell(&server, 1, "initialize", "{\"initializationOptions\":{\"inlayHints\":{\"types\":false}}}")
+    assert!(server.client.sent.last().contains("\"inlayHintProvider\":true") && !server.client.hints.types)
+    openFile(&server, "file:///x.xl")
+    tell(&server, 2, "textDocument/inlayHint", "{\"textDocument\":{\"uri\":\"file:///x.xl\"},\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":9,\"character\":1}}}")
+    server.event(&Event.Output(1, String("{\"xlc\":\"/x/xlc\",\"arguments\":[],\"problem\":null}")))
+    server.event(&Event.Ended(1, endedWell()))
+    server.event(&Event.Output(2, String("--serve")))
+    server.event(&Event.Ended(2, endedWell()))
+    assert!(system.taken(3).contains("\"request\":\"hints\",\"path\":\"/x.xl\",\"line\":3,\"endLine\":10}"))
 }
 
 @test fn theFormatterRunsBesideTheLoop() {

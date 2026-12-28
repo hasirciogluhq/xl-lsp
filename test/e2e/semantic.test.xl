@@ -1,4 +1,4 @@
-// semantic: hover, definition and completion of the real compiler, over text that is only in the editor.
+// semantic: hover, definition, completion and inlay hints of the real compiler, over text that is only in the editor.
 from "std" import println, format
 from "std/os/args" import fromArgv
 from "github.com/hasirciogluhq/xl-lsp/server" import serve
@@ -25,6 +25,16 @@ const MACROS: str = """
     @attribute fn log(decl: str, level: i64 = 1) -> String { return String() }
     @log() fn f() { }
     @entry fn main() -> i32 { return pl + two() }
+    """
+
+const LAYOUT: str = """
+    @repr(c)
+    struct Packet { kind: u8, length: u64, flag: u8 }
+
+    @entry fn main() -> i32 {
+        local p = Packet { kind: 1, length: 2, flag: 3 }
+        return p.kind as i32
+    }
     """
 
 @entry fn main(argc: i32, argv: **u8) -> i32 {
@@ -55,7 +65,15 @@ const MACROS: str = """
     e.expect("an attribute", &e.ask("completion", "main.xl", 4, 1), "\"label\":\"log\",\"kind\":3")
     e.expect("a parameter of an attribute", &e.ask("completion", "main.xl", 4, 5), "\"insertText\":\"level = \"")
 
+    e.change("main.xl", LAYOUT)
+    e.expect("a layout in a hover", &e.ask("hover", "main.xl", 1, 7), "Size 24, align 8, padding 14 (`@repr(c)`; 16 as a plain struct)")
+    e.request("textDocument/inlayHint", format("{{\"textDocument\":{{\"uri\":\"{}\"}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":7,\"character\":0}}}}}}", &e.uri("main.xl")).asStr())
+    local hints = e.reply()
+    e.expect("a type hint", &hints, "\"label\":\": Packet\",\"kind\":1")
+    e.expect("a layout hint", &hints, "\"label\":\"size 24, align 8, padding 14\"")
+
     // A request that is taken back has one answer all the same.
+    e.change("main.xl", MACROS)
     e.request("textDocument/completion", format("{{\"textDocument\":{{\"uri\":\"{}\"}},\"position\":{{\"line\":5,\"character\":35}}}}", &e.uri("main.xl")).asStr())
     e.notify("$/cancelRequest", format("{{\"id\":{}}}", e.lastId).asStr())
     e.check("a cancelled request is answered", e.reply().length() != 0)

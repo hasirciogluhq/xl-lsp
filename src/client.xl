@@ -1,7 +1,8 @@
 // client: the editor, as the server writes to it: replies, notifications and requests, each one framed on
 // stdout.
 from "std" import String, Vec, Stream, format
-from "github.com/hasirciogluhq/xl-jsonrpc" import writeMessage, quote, request, response, errorResponse, notification
+from "github.com/hasirciogluhq/xl-jsonrpc" import writeMessage, quote, request, response, errorResponse, notification, Message
+from "hints" import HintSettings, settingsOf
 
 // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#errorCodes
 /// The text changed while the answer was made.
@@ -15,6 +16,7 @@ enum Level: i32 { Error = 1, Warning = 2 }
 export class Client {
     utf8: bool          ///< it counts the columns in bytes, not in UTF-16 units
     progress: bool      ///< it shows work done progress
+    hints: HintSettings ///< the inlay hints it wants
     capture: bool       ///< keep the messages in `sent` instead (tests)
     sent: Vec<String>
     lost: bool          ///< it reads nothing any more
@@ -25,6 +27,7 @@ export class Client {
     fn init(self, capture: bool) {
         self.capture = capture
         self.output = Stream(1, false)
+        self.hints = settingsOf(&Message(String("{}")))
     }
 
     /// Answers the request `id` (raw JSON) with the raw JSON `result`.

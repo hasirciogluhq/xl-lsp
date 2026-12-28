@@ -1,7 +1,9 @@
 // semantic: the rows of a `symbol` or `complete` answer as the results of hover, definition and completion.
 //
 // A row has `kind`, `name`, `signature`, `type`, `module`, `doc`, and the place of the declaration when it has
-// one: `file`, 1-based `line`/`column` (bytes), exclusive `endLine`/`endColumn`.
+// one: `file`, 1-based `line`/`column` (bytes), exclusive `endLine`/`endColumn`. A row of `symbol` MAY have the
+// `value` of a constant or an enum member, and a `layout`: `size`, `align` and `padding` in bytes, for a field its
+// `offset`, for a type its `repr` and the `otherSize` it would have with the other of "c" and "xl".
 // https://github.com/hasirciogluhq/xlc/blob/main/docs/serve.md
 from "std" import String, Vec, JsonWriter, format, join, isAlnum, assert
 from "github.com/hasirciogluhq/xl-jsonrpc" import Message
@@ -208,7 +210,7 @@ const TWICE: str = "{\"kind\":\"macro\",\"name\":\"twice\",\"signature\":\"\",\"
 }
 #endif
 
-/// The signature as code, then the doc comment.
+/// The signature as code, then what the compiler computed, then the doc comment.
 fn markdown(row: *Message) -> String {
     local signature = row.string("/signature")
     local kind = row.string("/kind")
@@ -216,10 +218,76 @@ fn markdown(row: *Message) -> String {
         signature = format("{} {}", &kind, &row.string(kind.equals("module") ? "/module" : "/name"))
     }
     local out = format("```xlang\n{}\n```", &signature)
+    local value = row.string("/value")
+    if value.length() != 0 { out.append(format("\n\nValue: {}", &inlineCode(&value))) }
+    if row.raw("/layout").length() != 0 { out.append(format("\n\n{}", &layoutLine(row))) }
     local doc = row.string("/doc")
     if doc.length() != 0 { out.append(format("\n\n{}", &doc)) }
     return out
 }
+
+/// `text` as Markdown code in a line, also when it has backticks of its own.
+fn inlineCode(text: *String) -> String {
+    local fence = String("`")
+    while text.contains(fence.asStr()) { fence.push(b'`') }
+    local pad = fence.length() > 1 ? " " : ""
+    return format("{}{}{}{}{}", &fence, pad, text, pad, &fence)
+}
+
+/// The sizes of the `layout` of a row: of a field where it lies, of a type its repr and what the other one would take.
+fn layoutLine(row: *Message) -> String {
+    local size = number(row, "/layout/size")
+    local align = number(row, "/layout/align")
+    local padding = number(row, "/layout/padding")
+    local field = row.raw("/layout/offset").length() != 0
+    local out = format("Size {}, align {}", size, align)
+    if field { out = format("Offset {}, size {}, align {}", number(row, "/layout/offset"), size, align) }
+    if padding != 0 { out.append(format(", padding {}{}", padding, field ? " behind it" : "")) }
+    if field { return out }
+    local repr = row.string("/layout/repr")
+    local other = number(row, "/layout/otherSize")
+    local differs = row.raw("/layout/otherSize").length() != 0 && other != size
+    if repr.equals("xl") {
+        if differs { out.append(format(" ({} with `@repr(c)`)", other)) }
+    } else if repr.length() != 0 {
+        out.append(repr.equals("packed") ? " (`@packed`" : " (`@repr(c)`")
+        if differs { out.append(format("; {} as a plain struct", other)) }
+        out.append(")")
+    }
+    return out
+}
+
+#if test
+/// The hover block of a row with the members `more`, without its signature block.
+fn computed(more: str) -> String {
+    local row = Message(format("{{\"kind\":\"struct\",\"signature\":\"S\",{}}}", more))
+    return markdown(&row).replace("```xlang\nS\n```", "")
+}
+
+@test fn theValueStandsBeforeTheDoc() {
+    assert!(computed("\"value\":\"42\",\"doc\":\"D.\"").equals("\n\nValue: `42`\n\nD."))
+    assert!(computed("\"value\":\"\\\"a`b\\\"\"").equals("\n\nValue: `` \"a`b\" ``"))
+    assert!(computed("\"doc\":\"\"").length() == 0)
+}
+
+@test fn theLayoutOfAReprCTypeNamesThePlainStruct() {
+    assert!(computed("\"layout\":{\"size\":24,\"align\":8,\"padding\":13,\"repr\":\"c\",\"otherSize\":16},\"doc\":\"D.\"")
+        .equals("\n\nSize 24, align 8, padding 13 (`@repr(c)`; 16 as a plain struct)\n\nD."))
+    assert!(computed("\"layout\":{\"size\":8,\"align\":8,\"padding\":0,\"repr\":\"c\",\"otherSize\":8}").equals("\n\nSize 8, align 8 (`@repr(c)`)"))
+    assert!(computed("\"layout\":{\"size\":9,\"align\":1,\"padding\":0,\"repr\":\"packed\"}").equals("\n\nSize 9, align 1 (`@packed`)"))
+}
+
+@test fn theLayoutOfAPlainTypeNamesReprC() {
+    assert!(computed("\"layout\":{\"size\":16,\"align\":8,\"padding\":5,\"repr\":\"xl\",\"otherSize\":24}").equals("\n\nSize 16, align 8, padding 5 (24 with `@repr(c)`)"))
+    assert!(computed("\"layout\":{\"size\":16,\"align\":8,\"padding\":5,\"repr\":\"xl\"}").equals("\n\nSize 16, align 8, padding 5"))
+    assert!(computed("\"layout\":{\"size\":4,\"align\":4,\"padding\":0}").equals("\n\nSize 4, align 4"))
+}
+
+@test fn theLayoutOfAFieldSaysWhereItLies() {
+    assert!(computed("\"layout\":{\"size\":8,\"align\":8,\"padding\":5,\"offset\":8}").equals("\n\nOffset 8, size 8, align 8, padding 5 behind it"))
+    assert!(computed("\"layout\":{\"size\":8,\"align\":8,\"padding\":0,\"offset\":0}").equals("\n\nOffset 0, size 8, align 8"))
+}
+#endif
 
 /// A `MarkupContent` value.
 fn markup(w: *JsonWriter, text: str) {

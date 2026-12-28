@@ -15,10 +15,11 @@ from "client" import Client, CONTENT_MODIFIED, REQUEST_CANCELLED
 from "diagnostics" import filesOf
 from "documents" import Documents
 from "findings" import Findings
+from "hints" import inlayHints
 from "positions" import Columns, offsetAt, columnAt
 from "progress" import Progress
 from "semantic" import Spot, hover, locations, completions
-from "serve" import LineCutter, textLine, closeLine, checkLine, placeLine, cancelLine, shutdownLine, elements, integer, number
+from "serve" import LineCutter, textLine, closeLine, checkLine, placeLine, hintsLine, cancelLine, shutdownLine, elements, integer, number
 from "system" import System, Event, Ending
 from "take" import take
 from "toolchain" import Setup, setupOf, environmentLaunch, helpLaunch, serveLaunch, configurationFiles, dirOf, isBelow
@@ -82,7 +83,12 @@ struct Checked {
     id: u64         ///< of the check that is not answered, 0 for none
 }
 
-export enum Wanted: u8 { Hover, Definition, Completion }
+export enum Wanted {
+    Hover
+    Definition
+    Completion
+    Hints(u64)      ///< those from the line of the place to this one, counted as the client counts
+}
 
 /// A request of the client about a place.
 struct Question {
@@ -530,7 +536,11 @@ export class Project {
         if q.id != 0 || !self.isRunning() { return }
         self.lastId++
         q.id = self.lastId
-        self.write(placeLine(q.what == Wanted.Completion ? "complete" : "symbol", q.id, &q.path, q.line + 1, q.column))
+        switch q.what {
+            case Wanted.Hints(last) { self.write(hintsLine(q.id, &q.path, q.line + 1, last + 1)) }
+            case Wanted.Completion { self.write(placeLine("complete", q.id, &q.path, q.line + 1, q.column)) }
+            case Wanted.Hover, Wanted.Definition { self.write(placeLine("symbol", q.id, &q.path, q.line + 1, q.column)) }
+        }
     }
 
     fn isRunning(self) -> bool {
@@ -624,7 +634,8 @@ export class Project {
         }
         local problem = m.string("/error/message")
         if problem.length() != 0 {
-            self.client.log(&format("xlc: {}", &problem))
+            // A compiler that does not know a request has nothing to say about it.
+            if !m.string("/error/code").equals("unknown-request") { self.client.log(&format("xlc: {}", &problem)) }
             self.client.reply(&q.reply, &nothing(q.what))
             return
         }
@@ -632,18 +643,21 @@ export class Project {
             self.client.refuse(&q.reply, CONTENT_MODIFIED, "the text changed")
             return
         }
-        self.client.reply(&q.reply, &self.result(q, &elements(m, "/rows")))
+        self.client.reply(&q.reply, &self.result(q, m))
     }
 
-    fn result(self, q: *Question, rows: *Vec<Message>) -> String {
+    fn result(self, q: *Question, m: *Message) -> String {
         switch q.what {
-            case Wanted.Hover { return hover(rows) }
-            case Wanted.Definition { return locations(rows, &Columns(self.client.utf8, self.docs, self.system)) }
+            case Wanted.Hover { return hover(&elements(m, "/rows")) }
+            case Wanted.Definition { return locations(&elements(m, "/rows"), &Columns(self.client.utf8, self.docs, self.system)) }
             case Wanted.Completion {
                 switch self.docs.find(&q.path) {
-                    case Option.Some(doc) { return completions(rows, &Spot { source: &doc.text, at: q.at, line: q.line, character: q.character }) }
+                    case Option.Some(doc) { return completions(&elements(m, "/rows"), &Spot { source: &doc.text, at: q.at, line: q.line, character: q.character }) }
                     case Option.None { return nothing(q.what) }
                 }
+            }
+            case Wanted.Hints {
+                return inlayHints(&elements(m, "/hints"), &self.client.hints, &q.path, &Columns(self.client.utf8, self.docs, self.system))
             }
         }
     }
@@ -657,7 +671,12 @@ export class Project {
 }
 
 /// The result of a request there is no answer to.
-export fn nothing(what: Wanted) -> String { return String(what == Wanted.Hover ? "null" : "[]") }
+export fn nothing(what: Wanted) -> String {
+    switch what {
+        case Wanted.Hover { return String("null") }
+        case Wanted.Definition, Wanted.Completion, Wanted.Hints { return String("[]") }
+    }
+}
 
 #if test
 /// A project in `/p` with a client, over a fake system.
@@ -792,6 +811,30 @@ class Bench {
     assert!(b.system.taken(3).equals("{\"request\":\"cancel\",\"cancels\":2}\n"))
     b.output(3, "{\"id\":2,\"path\":\"/p/a.xl\",\"version\":1,\"rows\":[]}\n")
     assert!(b.sent().contains("\"id\":7,\"error\":{\"code\":-32800"))
+}
+
+@test fn hintsAreAskedForByLinesAndAnswered() {
+    local b = Bench()
+    b.start()
+    b.project.ask(&String("7"), Wanted.Hints(4), &String("/p/a.xl"), 0, 0)
+    assert!(b.system.taken(3).equals("{\"id\":2,\"request\":\"hints\",\"path\":\"/p/a.xl\",\"line\":1,\"endLine\":5}\n"))
+    b.output(3, "{\"id\":2,\"path\":\"/p/a.xl\",\"version\":1,\"hints\":[{\"kind\":\"type\",\"line\":1,\"column\":4,\"text\":\": i32\"}]}\n")
+    assert!(b.sent().equals("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[{\"position\":{\"line\":0,\"character\":3},\"label\":\": i32\",\"kind\":1}]}"))
+    b.project.ask(&String("8"), Wanted.Hints(4), &String("/p/a.xl"), 0, 0)
+    b.output(3, "{\"id\":3,\"path\":\"/p/a.xl\",\"version\":1,\"cancelled\":true}\n")
+    assert!(b.sent().contains("\"id\":8,\"error\":{\"code\":-32801"))
+}
+
+@test fn aCompilerWithoutHintsAnswersNoneAndNothingIsSaid() {
+    local b = Bench()
+    b.start()
+    b.project.ask(&String("7"), Wanted.Hints(4), &String("/p/a.xl"), 0, 0)
+    b.output(3, "{\"id\":2,\"error\":{\"code\":\"unknown-request\",\"message\":\"the server does not know hints\"}}\n")
+    assert!(b.client.sent.length() == 1 && b.sent().equals("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[]}"))
+    // Another failure is logged.
+    b.project.ask(&String("8"), Wanted.Hints(4), &String("/p/a.xl"), 0, 0)
+    b.output(3, "{\"id\":3,\"error\":{\"code\":\"panic\",\"message\":\"boom\"}}\n")
+    assert!(b.client.sent.length() == 3 && b.client.sent.get(1).contains("xlc: boom"))
 }
 
 @test fn aCrashedCompilerStartsAgainAfterGrowingPauses() {

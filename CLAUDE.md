@@ -2,7 +2,7 @@
 
 ## What this repo is
 - The Language Server Protocol implementation for **xlang**, written in xlang. It stands as the `xl-lsp/` git submodule of `hasirciogluhq/xlang`.
-- Implemented: lifecycle, full text sync, diagnostics, hover, definition, completion and progress from one `xlc --serve` per project (xlc `docs/serve.md`; options from `xl env --json`), formatting (`xl fmt --stdin`). References, rename, code actions and signature help are not implemented; what they need goes into `xlc --serve`, not here.
+- Implemented: lifecycle, full text sync, diagnostics, hover, definition, completion, inlay hints and progress from one `xlc --serve` per project (xlc `docs/serve.md`; options from `xl env --json`), formatting (`xl fmt --stdin`). References, rename, code actions and signature help are not implemented; what they need goes into `xlc --serve`, not here.
 - It is both a **library** (`src/index.xl`, re-exporting the modules) and a **binary** (`src/main.xl`, the only `@entry`).
 
 ## Layout
